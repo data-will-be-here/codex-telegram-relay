@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.24 — 2026-11-30
+
+- Add `/close` to unload a selected idle Codex session and archive its history while keeping the Telegram topic and messages. List sessions oldest first, omit missing and archived sessions, and refresh the same menu after each closure. Saved unloaded sessions remain eligible.
+
+- Let a new Telegram message continue its existing Codex session when the previous turn failed and left a `systemError` status, including after a usage limit resets.
+- React with 👀 on the original Telegram message after accepting text, attachments or answers for Codex. The reaction adds no chat message.
+- Show existing agent permission differences in `/permissions`. Add an explicitly confirmed request for the main agent to replace old workers in a new root turn, preserving handoff progress and pending-review authority. Journal interrupt/start outcomes and reconcile uncertain dispatch without replay.
+- Confirm `/new PATH` before opening a project session. Check folder existence, explain missing-folder creation, and create missing parents only after acceptance; retain local scope checks and durable recovery.
+- Normalize Windows drive letters before creation and keep failed relay-owned sessions fenced from ordinary discovery, preventing a second topic after a `d:`/`D:` metadata mismatch.
+- Add opt-in automatic Codex selection with managed/current preference, verified fallback and reconnect discovery; preserve legacy/fixed executable choices and pairing.
+- Report actual relay, proxy and daemon versions in doctor and requested status. Add an explicit public stable-metadata lookup and cross-platform latest installation smoke without automatic Codex updates or extra Telegram notices.
+- Preserve supported permissions across `/clear`, verify the empty replacement before switching, and durably release the relay's retired native subscriptions. Unsupported custom policies keep the original topic usable.
+- Add `/stop` to the command list and help for exact native turn interruption, including approval/question waits. Deduplicate uncertain requests and retire stopped-turn controls; keep ordinary text and existing cards free of extra waiting notifications.
+
 ## 0.1.23 — 2026-11-18
 
 - Add `/rename [NEW NAME]` for the current Telegram topic. Without arguments, accept the next text message in that topic, with Cancel and Restore default buttons; Telegram Reply is optional. Invalid names and attachments stay out of Codex, slash commands still work, and other topics are unaffected.

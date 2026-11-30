@@ -8,6 +8,8 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { AsyncQuestionReader, type AsyncQuestion } from './async-questions.js';
 import { permissionSignature, validPermissionSettings } from './permission-settings.js';
+import { captureClearSettingsSnapshot, clearStartSettings, equivalentClearSettings, ClearSettingsError, type ClearSettingsSnapshot } from './clear-settings.js';
+import { daemonVersion, readProxyVersion, relayVersion, type RuntimeInfo } from './runtime-info.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { array, object, string, type Codex, type Json, type RpcRequest, type Session, type UserInput, type ModelSettings, type PermissionPatch, type PermissionSnapshot } from './types.js';
 
@@ -16,6 +18,12 @@ const METADATA_READ_CONCURRENCY = 8;
 
 export class RpcError extends Error {
   constructor(message: string, readonly uncertain: boolean) { super(message); }
+}
+
+/** A metadata read reports this exact error when the thread is neither live nor stored. */
+export function isMissingThread(error: unknown, threadId: string): boolean {
+  return error instanceof RpcError && !error.uncertain &&
+    error.message === `Codex rejected the request: thread not loaded: ${threadId}`;
 }
 
 export class FirstMessageRequiredError extends RpcError {
@@ -32,6 +40,7 @@ export class CodexClient extends EventEmitter implements Codex {
   private failure?: Error;
   private questionReaders = new Map<string, AsyncQuestionReader>();
   private permissionSettings = new Map<string, { settings: Json; version: number }>();
+  private runtime: RuntimeInfo = { relayVersion, proxyVersion: null, daemonVersion: null, compatibility: 'unknown' };
 
   constructor() {
     super();
@@ -44,11 +53,13 @@ export class CodexClient extends EventEmitter implements Codex {
   private cachePermissions(threadId: string, settings: Json): void {
     const selected = { cwd: settings.cwd, sandboxPolicy: settings.sandboxPolicy, approvalPolicy: settings.approvalPolicy,
       approvalsReviewer: settings.approvalsReviewer, activePermissionProfile: settings.activePermissionProfile,
-      model: settings.model, modelProvider: settings.modelProvider };
+      model: settings.model, modelProvider: settings.modelProvider,
+      runtimeWorkspaceRoots: settings.runtimeWorkspaceRoots ?? this.permissionSettings.get(threadId)?.settings.runtimeWorkspaceRoots };
     this.permissionSettings.set(threadId, { settings: structuredClone(selected), version: (this.permissionSettings.get(threadId)?.version ?? 0) + 1 });
   }
 
   async connect(binary: string, args = ['app-server', 'proxy']): Promise<void> {
+    const proxyVersion = readProxyVersion(binary);
     const env = { ...process.env };
     for (const key of Object.keys(env)) {
       if (/telegram.*token|bot.*token|relay.*token/iu.test(key)) delete env[key];
@@ -85,11 +96,26 @@ export class CodexClient extends EventEmitter implements Codex {
       socket.once('close', fail);
       socket.once('open', () => { socket.off('error', fail); socket.off('close', fail); resolve(); });
     });
-    await this.call('initialize', {
-      clientInfo: { name: 'codex_telegram_relay', title: 'Codex Telegram Relay', version: '0.1.21' },
+    const initialized = object(await this.call('initialize', {
+      clientInfo: { name: 'codex_telegram_relay', title: 'Codex Telegram Relay', version: relayVersion },
       capabilities: { experimentalApi: true, optOutNotificationMethods: ['item/commandExecution/outputDelta', 'item/reasoning/textDelta'] },
-    });
+    }));
+    this.runtime.daemonVersion = daemonVersion(initialized.userAgent);
     socket.send(JSON.stringify({ method: 'initialized' }));
+    this.runtime.proxyVersion = await proxyVersion;
+  }
+
+  runtimeInfo(): RuntimeInfo { return { ...this.runtime }; }
+
+  async probeReadOnly(): Promise<boolean> {
+    this.runtime.compatibility = 'unknown';
+    try {
+      const result = object(await this.call('thread/loaded/list', {}, 8000));
+      if (!Array.isArray(result.data) || result.data.length > 10_000 ||
+          !result.data.every(id => typeof id === 'string' && /^[^\s\x00-\x1f\x7f]{1,256}$/u.test(id)) || this.closed) return false;
+      this.runtime.compatibility = 'verified';
+      return true;
+    } catch { return false; }
   }
 
   private receive(message: Json): void {
@@ -163,12 +189,56 @@ export class CodexClient extends EventEmitter implements Codex {
   }
 
   async read(threadId: string, timeoutMs?: number): Promise<Json> { return object(object(await this.call('thread/read', { threadId }, timeoutMs)).thread); }
-  async createThread(cwd: string, marker: string, source?: 'clear'): Promise<Json> {
-    return object(object(await this.call('thread/start', { cwd, ephemeral: false, threadSource: marker, ...(source ? { sessionStartSource: source } : {}) })).thread);
+  async captureClearSettings(threadId: string, cwd: string): Promise<ClearSettingsSnapshot> {
+    const before = this.permissionSettings.get(threadId)?.version;
+    const result = object(await this.call('thread/resume', { threadId, excludeTurns: true }));
+    if (object(result.thread).id !== threadId) throw new ClearSettingsError('Native permission snapshot returned another session.');
+    if (this.permissionSettings.get(threadId)?.version !== before) throw new RpcError('Native permissions changed while checking the session. Retry /clear.', false);
+    const settings = { ...result, sandboxPolicy: result.sandbox };
+    try {
+      const snapshot = captureClearSettingsSnapshot(settings, cwd);
+      this.cachePermissions(threadId, settings);
+      return snapshot;
+    } catch (error) {
+      if (error instanceof ClearSettingsError) throw error;
+      throw new RpcError(error instanceof Error ? error.message : 'Native permissions cannot be transferred safely.', false);
+    }
   }
+  async validateClearSettings(threadId: string, snapshot: ClearSettingsSnapshot): Promise<void> {
+    const actual = await this.captureClearSettings(threadId, string(snapshot.settings.cwd));
+    if (!equivalentClearSettings(snapshot, actual.settings)) throw new ClearSettingsError('The native permissions differ from the saved /clear selection. The topic was not switched.');
+  }
+  clearSettingsCurrent(threadId: string, snapshot: ClearSettingsSnapshot): boolean {
+    const settings = this.permissionSettings.get(threadId)?.settings;
+    if (this.closed || !settings) return false;
+    try { return equivalentClearSettings(snapshot, settings); } catch { return false; }
+  }
+  async createThread(cwd: string, marker: string, source?: 'clear', snapshot?: ClearSettingsSnapshot): Promise<Json> {
+    if (snapshot && source !== 'clear') throw new RpcError('Permission carryover is only supported for /clear.', false);
+    let overrides: Json = {};
+    if (snapshot) {
+      try { overrides = clearStartSettings(snapshot, cwd); }
+      catch (error) { throw new RpcError(error instanceof Error ? error.message : 'Invalid permission snapshot.', false); }
+    }
+    const result = object(await this.call('thread/start', { ...overrides, cwd, ephemeral: false, threadSource: marker, ...(source ? { sessionStartSource: source } : {}) }));
+    const thread = object(result.thread);
+    // Return the known native ID before any settings qualification; callers durably record it first.
+    if (string(thread.id)) this.cachePermissions(string(thread.id), { ...result, sandboxPolicy: result.sandbox });
+    return thread;
+  }
+  async unsubscribe(threadId: string): Promise<void> {
+    const result = object(await this.call('thread/unsubscribe', { threadId }));
+    if (!['unsubscribed', 'notSubscribed', 'notLoaded'].includes(String(result.status))) throw new RpcError('Native subscription cleanup could not be confirmed.', true);
+    this.permissionSettings.delete(threadId); this.questionReaders.delete(threadId);
+  }
+  async archive(threadId: string): Promise<void> {
+    await this.call('thread/archive', { threadId });
+    this.permissionSettings.delete(threadId); this.questionReaders.delete(threadId);
+  }
+  async interrupt(threadId: string, turnId: string): Promise<void> { await this.call('turn/interrupt', { threadId, turnId }); }
   async setThreadName(threadId: string, name: string): Promise<void> { await this.call('thread/name/set', { threadId, name }); }
-  async nonArchivedThread(threadId: string): Promise<Json | undefined> {
-    const thread = await this.read(threadId);
+  async nonArchivedThread(threadId: string, timeoutMs?: number): Promise<Json | undefined> {
+    const thread = await this.read(threadId, timeoutMs);
     const path = string(thread.path);
     if (!path || (await lstat(path)).isSymbolicLink()) throw new RpcError('The saved native history path could not be verified.', false);
     const target = await realpath(path);
@@ -243,6 +313,10 @@ export class CodexClient extends EventEmitter implements Codex {
       cursors.add(cursor);
     }
     throw new RpcError('Permissions catalog scan was incomplete.', false);
+  }
+  permissionState(threadId: string): Json | undefined {
+    const settings = this.permissionSettings.get(threadId)?.settings;
+    return settings && validPermissionSettings(settings) ? structuredClone(settings) : undefined;
   }
   async permissionCatalog(threadId: string, cwd: string): Promise<PermissionSnapshot> {
     const results = await Promise.all([
@@ -335,6 +409,7 @@ export class CodexClient extends EventEmitter implements Codex {
   }
   close(): void { this.closed = true; this.socket?.terminate(); this.child?.kill(); this.disconnect(new RpcError('Codex disconnected.', true)); }
   private disconnect(error: Error): void {
+    this.runtime.compatibility = 'unknown';
     this.failure ??= error;
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error); }
     this.pending.clear(); this.requests.clear(); this.permissionSettings.clear();

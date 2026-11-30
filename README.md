@@ -35,7 +35,7 @@ Install Codex Telegram Relay on my computer: https://github.com/data-will-be-her
 Follow the README's "Agent-assisted installation" instructions. Before pairing or starting the relay, explain the remote-control risk and recommend the Telegram account/device protections in that workflow. Explain automatic discovery versus selected projects and ask which mode I want before configuring it. Complete local installation and help me pair my own Telegram bot. If the installed release supports file exports, offer to help add artifact-delivery instructions to my AGENTS.md. I will enter the token locally with hidden input; do not ask me to paste it into this chat.
 ```
 
-[Public preview v0.1.23](https://github.com/data-will-be-here/codex-telegram-relay/releases/tag/v0.1.23). Rename the current topic with `/rename`: type its new name in your next message, without using Reply, or choose Cancel / Restore default. Custom names survive restart, topic recovery and `/clear`; native session names and task labels are preserved. Available in Classic and Widgets, including unloaded native sessions. Fresh installations start in Widgets; upgrades retain their view, pairing and topics. Interactive Git installations offer startup updates with `Update now? [Y/n]`, staged builds and private backups. Qualified with Codex CLI 0.166.0; see the compatibility limits below.
+[Public preview v0.1.24](https://github.com/data-will-be-here/codex-telegram-relay/releases/tag/v0.1.24) adds `/close` to unload and archive idle sessions from one Telegram menu. Use `/new PATH` to confirm a project folder, `/stop` to interrupt the current turn, and `/clear` to start fresh with supported permissions carried over. Accepted messages receive a 👀 reaction. `/status` and `doctor` show the relay, proxy and daemon versions separately. Session lifecycle checks ran on Windows with Codex 0.172.0.
 
 `main` is the release branch; ongoing development and contribution PRs use `dev`. Install a version tag as shown below for a reproducible release.
 
@@ -86,7 +86,7 @@ Install from the GitHub source release. No npm registry package is published.
 > **Account security:** This bot is remote control of Codex. Anyone controlling your paired Telegram account can act within the connected sessions' permissions and may obtain readable files or their contents. Protect the account, bot token and computer/server. Enable Telegram's cloud password (Two-Step Verification), an app passcode with auto-lock, and a device screen lock; review active sessions. The cloud password protects new logins, not an already unlocked session. See the [security guidance](SECURITY.md#protect-the-account-you-pair).
 
 ```sh
-git clone --branch v0.1.23 https://github.com/data-will-be-here/codex-telegram-relay.git
+git clone --branch v0.1.24 https://github.com/data-will-be-here/codex-telegram-relay.git
 cd codex-telegram-relay
 npm ci
 npm start -- doctor
@@ -117,7 +117,7 @@ codex-telegram-relay start
 
 ### Upgrade an existing installation
 
-**Before upgrading to v0.1.23, stop the relay and back up its complete private state directory** (including SQLite sidecar files, configuration and pairing). Keep that backup private. State introduced in v0.1.21 stores per-turn task labels and persists review/settings screen plans alongside widget/table/file delivery progress, status snapshots and new-session/reset state. **In-place downgrade to v0.1.19 or older is unsupported even after queues drain**: old code cannot use the upgraded database layout. Do not use an older release to handle pending v0.1.22 screen deliveries, approval Details or pin jobs. For rollback, stop every relay process and restore a compatible pre-upgrade backup; restoring it does not undo later Telegram/Codex actions, so reconcile post-backup deliveries and sessions before restarting. Prefer a forward fix if newer state must be preserved.
+**Before upgrading to v0.1.24, stop the relay and back up its complete private state directory** (including SQLite sidecar files, configuration and pairing). Keep that backup private. State introduced in v0.1.21 stores per-turn task labels and persists review/settings screen plans alongside widget/table/file delivery progress, status snapshots and new-session/reset state. **In-place downgrade to v0.1.19 or older is unsupported even after queues drain**: old code cannot use the upgraded database layout. Do not use an older release to handle pending v0.1.22 screen deliveries, approval Details or pin jobs. For rollback, stop every relay process and restore a compatible pre-upgrade backup; restoring it does not undo later Telegram/Codex actions, so reconcile post-backup deliveries and sessions before restarting. Prefer a forward fix if newer state must be preserved.
 
 Since v0.1.20, newly opened sessions wait for their first local Codex message before the relay creates a topic. Existing saved topics explain this waiting state instead of reporting a connection failure. Readiness is retried automatically without submitting or replaying instructions.
 
@@ -197,7 +197,7 @@ Private snapshots freeze the queued bytes and are removed on completion/rejectio
 
 ### Windows
 
-The relay launches a **native `codex.exe`**, never a `.cmd`/`.bat` shell wrapper. It searches the npm Codex installation and the managed daemon package. If needed, pass the native executable explicitly:
+The relay launches a **native `codex.exe`**, never a `.cmd`/`.bat` shell wrapper. New setups use automatic selection: the current managed installation in this `CODEX_HOME`, then supported PATH/npm binaries. If needed, pass the native executable explicitly:
 
 ```powershell
 npm start -- doctor --codex-bin 'C:\absolute\path\to\codex.exe'
@@ -206,7 +206,7 @@ npm start -- setup --codex-bin 'C:\absolute\path\to\codex.exe'
 
 ### macOS and Linux
 
-Executable links from Homebrew/native installers are resolved. For npm installations, the relay locates the actual platform binary behind `codex.js`, including hoisted and nested optional packages; the JavaScript/shell launcher is never executed by the relay. Unix execute permissions and ELF/Mach-O format are checked. CI installs official Codex 0.166.0 and checks its native version and proxy command on each OS; a complete real-session/Telegram exchange on macOS/Linux still needs acceptance testing.
+Executable links from Homebrew/native installers are resolved. For npm installations, the relay locates the actual platform binary behind `codex.js`, including hoisted and nested optional packages; the JavaScript/shell launcher is never executed by the relay. Unix execute permissions and ELF/Mach-O format are checked. CI checks the pinned Codex 0.166.0 baseline and a separate current stable installation/proxy command on each OS; a complete real-session/Telegram exchange on macOS/Linux still needs acceptance testing.
 
 ### Automatically include new projects
 
@@ -238,8 +238,10 @@ Setup and each relay start synchronize the English command menu with `setMyComma
 | --- | --- |
 | Text in a project topic | Answer its pending question; otherwise steer the running turn or start a turn in the idle session |
 | `/sessions` | Show the saved session/topic bindings |
-| `/new` | Create a conversation without a project, or in a connected project (v0.1.20) |
-| `/clear` | Start a fresh conversation in this topic, preserving Telegram history (v0.1.20) |
+| `/close` | Pick an idle session to unload and archive immediately |
+| `/new [PATH]` | Choose a conversation location, or open an existing project folder directly |
+| `/clear` | Start a fresh conversation in this topic, preserving Telegram history and supported permission settings |
+| `/stop` | Interrupt this topic's current turn, including while it waits for approval |
 | `/rename [NEW NAME]` | Rename this topic; without a name, wait for the next text message (v0.1.23) |
 | `/status` | Show connection and uncertain-delivery counts |
 | `/limits` | Show fresh account limits and reset times (v0.1.20) |
@@ -255,7 +257,9 @@ Setup and each relay start synchronize the English command menu with `setMyComma
 | `/help` | Show help |
 | Approval buttons | Allow **once** or decline the specific pending native request |
 
-The relay accepts only the paired owner in their private chat. Incoming attachments are handled as described below. There are no direct shell endpoints, account-login commands or automatic history imports. New conversations use an automatically prepared workspace or known projects within the current discovery scope. Instructions follow the session's effective native Codex permissions; only an explicit `/permissions` selection changes them.
+The relay accepts only the paired owner in their private chat. Incoming attachments are handled as described below. There are no direct shell endpoints, account-login commands or automatic history imports. New conversations use an automatically prepared workspace, known projects or an explicitly entered existing project folder within the current discovery scope. Instructions follow the session's effective native Codex permissions; only an explicit `/permissions` selection changes them.
+
+`/stop` is available in the command list and `/help`, without a separate Stop button. It interrupts the exact current turn through native Codex, including while approval or a question is pending. The existing turn result confirms completion; the relay does not approve requests or send additional waiting acknowledgements. Ordinary text such as ?stop? remains model input and may wait behind an approval.
 
 Since v0.1.18, the main command menu is simplified. Ordinary text answers a pending question; with several pending questions, select “Type an answer” on the intended card first. `/questions` brings those cards back with working choice buttons; it does not merely list their titles. `/bind` and `/repair` remain available through help/manual input but are hidden from the main command menu.
 
@@ -295,15 +299,23 @@ Proven connection failures before a widget request is sent are retried after thr
 
 Send `/permissions` in an attached session topic to see its current settings and a fresh catalog of allowed native profiles. No local opt-in is needed; Codex must support the native profile/settings APIs. The menu matches the CLI: Ask for approval, Approve for me, Full Access and Read Only, followed by custom profiles. Only choices allowed by the native catalog, feature flags and managed requirements are offered.
 
-An ordinary profile applies on selection. Full Access first shows a warning and requires separate confirmation: local commands may modify files outside the project and access the network without approval prompts. Custom profiles also require confirmation with their native description. Changes persist for following requests in this same session, including local requests. An active turn or pending approval, other sessions and global configuration are unaffected.
+An ordinary profile applies on selection. Full Access first shows a warning and requires separate confirmation: local commands may modify files outside the project and access the network without approval prompts. Custom profiles also require confirmation with their native description. Changes persist for following turns in this same session, including local turns. The profile selection leaves active turns, pending approvals, other sessions and global configuration unchanged.
+
+The same card shows verified existing descendants and their recorded native settings; unavailable settings are labeled unknown. Codex 0.172.0 rejects direct settings changes for multi-agent v2 workers. After choosing the root mode, **Replace existing agents…** offers a separate **Pause and request replacement** confirmation. This can interrupt the exact current root turn, waits until it is idle, and sends one instruction in a NEW root turn with the selected settings. The main agent is asked to retain files/history, obtain text-only handoff summaries, stop reusing old workers, and create new agents for unfinished work. This is a request to the main agent, not a claim that the relay directly changed or already replaced every worker. Old approval requests are never accepted by this action. Mode/status changes remain in the same card.
+
+The handoff is journaled before interrupt/start operations. Changed turns, routes, scope, agent membership or permissions invalidate the request. Unknown send outcomes are not replayed; an exact user-message marker in root history can confirm receipt. After manually checking that history, **Clear uncertain request…** clears only the local uncertainty record and requires another explicit selection for any new action. A queued confirmation expires after ten minutes; final handoff records follow the seven-day state retention policy.
 
 Ask for approval selects the workspace profile with user approval review. Approve for me selects the same workspace profile with native automatic review; it does not grant Full Access. Both use on-request approval policy. Full Access selects unrestricted access with no approval prompts; Read Only selects the read-only profile with on-request user review. Each standard choice applies the complete profile/policy/reviewer preset, and the current marker compares all three. Custom profiles preserve the existing policy and reviewer. Codex remains authoritative.
 
 Opening, paging and cancelling never change settings. Buttons expire after ten minutes and belong only to the original message, topic and connection. A local settings change invalidates an earlier selection. Unknown write outcomes are never automatically repeated: check permissions in Codex before another selection. [Protocol and verification](docs/architecture.md#session-permission-selection).
 
+### Closing a saved session
+
+Send `/close` in the bot chat and choose a saved session. The menu lists sessions from oldest to newest and removes each closed session's button so you can continue from the same message. Codex unloads the selected session and archives its history. The Telegram topic and its messages stay available. Active turns, pending responses, and ongoing deliveries block closing. To use the same topic again, restore the archived conversation in Codex.
+
 ## Fresh conversation in the current topic: /clear (v0.1.20)
 
-Send `/clear` without arguments in a saved session topic to start a new empty conversation in the same canonical directory. Telegram messages and the previous native transcript remain available. No new Telegram topic is created and no model task is started. An open terminal stays on the previous native session; the bot reports the new session ID. The new conversation uses Codex's project/default model and permissions, and the relay-wide Classic/Widgets preference is preserved. A verified non-archived unloaded conversation can also be cleared without resuming its old terminal; active work, pending input, deliveries and unverifiable history still block the switch. Refusals identify the concrete blocker.
+Send `/clear` without arguments in a saved session topic. It creates one empty native conversation in the same cwd and reuses this Telegram topic. Telegram and native history remain available; an open terminal stays on its previous conversation. The relay captures supported permission settings, including approval reviewer, workspace roots and network access, and verifies the replacement before switching. An unsupported custom policy leaves the original topic usable instead of falling back to project defaults. Model settings still use project defaults. Old relay subscriptions are released after the durable switch; other clients and history are preserved. Codex controls when an idle unsubscribed runtime unloads. Active work, pending input and deliveries block `/clear`; uncertain creation is recovered without another start.
 
 The current session must be idle, with no pending questions/approvals or queued deliveries/uploads. During the switch new input and settings controls are blocked. A definite creation rejection keeps the original topic usable. Unknown creation outcomes are reconciled by an operation marker without replaying creation; known IDs survive attachment or local persistence failures. After the atomic handoff the old session is excluded from automatic relay discovery and its old controls cannot change the new session. Saved Full answer buttons remain readable in the same eligible topic/project lineage. Native files/history are not deleted, archived or reverted. Explicitly moved or unrelated topic bindings invalidate the historical read route.
 
@@ -323,6 +335,8 @@ npm start -- new enable --scratch-root /absolute/path/to/conversations
 Use canonical absolute directories for overrides. Keep scratch outside Git repositories, project roots, relay private data and `CODEX_HOME`. `npm start -- new` shows effective settings; `new disable` disables new creation while keeping existing conversations usable. These commands are optional; updating an existing relay requires only loading the updated code, not a new setup step.
 
 Send `/new` in any owner-private topic, an unbound topic, or without a topic. The first option is **No project — question / research** (a general conversation), followed by the current available project and other known projects. Long lists have pages and Cancel. Choosing a location starts creation immediately; there is no Apply step. Open the new topic and write the first task there. Text in the old topic continues to its original session, including pending questions and approvals.
+
+To enter a project directly, send `/new D:/code/donidoni` on Windows (`D:\code\donidoni` also works), or `/new /Users/name/code/donidoni` / `/new ~/code/donidoni` on macOS. Paths refer to the computer running the relay. Spaces are supported, with optional matching single or double quotes, for example `/new "D:/code/my project"`. The relay checks the folder and asks whether to open a session there. If it does not exist, the confirmation explains that the folder and any missing parent directories will be created. Open/Create and Cancel buttons are bound to that confirmation; no folder, topic or session is created before acceptance. Creation uses the same durable workflow; pending creation is recovered instead of duplicated. In selected-project mode the folder must be inside an allowed root; the command does not change discovery scope, configured roots or native permissions. Private Codex/relay directories and conversation workspaces cannot be used as project folders.
 
 Each general conversation uses a persistent `<scratchRoot>/<operation-id>` directory for reports, downloads and scripts. Chat history is separate because it is a new thread. Global Codex settings, skills, plugins, instructions and memory remain shared. Directories are retained for resumption and file export, not auto-deleted. Titles/headers use **No project**; UUID directories are not added to the project picker. Project sessions share the project's files and current Git branch; `/new` creates no worktree and copies no conversation history.
 
@@ -401,7 +415,11 @@ Since v0.1.17, supported command, file-change and permission approvals from load
 
 ## Updating Codex and recovering its executable
 
-If a Codex update removes the saved executable, restart the relay after starting your normal Codex sessions. The relay searches the supported native installation locations and saves a replacement path only after initialization and a successful shared-daemon session-list check. Pairing, bot token, session/topic IDs and native permissions are preserved. No CLI is downloaded, no alternate daemon is started, and no model turn is used for this check. Compatibility beyond the qualified Codex version still needs acceptance testing.
+Existing configurations keep their saved executable; an old configuration without a selection mode retains missing-file recovery. To opt into automatic selection, run `npm start -- start --codex-auto`. Every reconnect resolves managed/current and PATH again, retaining the previous available executable as the last automatic candidate. Each candidate uses a fresh proxy and must pass initialization and a bounded read-only loaded-session check before its selection is saved. Failed candidates are closed; no alternate daemon or model turn is started. A selection-save failure keeps the verified live connection running. Pairing, token, topics and permissions are preserved.
+
+An explicit `--codex-bin PATH` selects fixed mode. A failed fixed choice does not silently switch installations. `npm start -- doctor --codex-auto` previews automatic selection without changing files. `doctor` shows separate relay/proxy/daemon versions, source, path and the basic API check; `/status` shows only safe version fields without local paths. Different version numbers do not themselves imply incompatibility. Metadata that cannot be read is reported as unknown.
+
+`npm start -- doctor --check-codex-update` optionally reads the official public stable-version metadata. Normal startup and reconnect do not check or install Codex updates, change `CODEX_HOME`, or restart the shared daemon. CI checks both the pinned baseline and a separately resolved current stable installation/proxy command; this smoke test is not a full Telegram acceptance test.
 
 If discovery fails, select the installed native executable explicitly:
 
@@ -409,7 +427,7 @@ If discovery fails, select the installed native executable explicitly:
 npm start -- --codex-bin /absolute/path/to/native/codex
 ```
 
-On Windows use an absolute path to codex.exe. An existing but invalid executable is rejected rather than silently replaced. doctor --codex-bin PATH can inspect a replacement without saving any configuration.
+On Windows use an absolute path to codex.exe. An existing but invalid fixed or legacy executable is rejected rather than silently replaced. doctor --codex-bin PATH can inspect a replacement without saving any configuration.
 
 Known unanswered host questions now survive later turns and reconnects. Recovery extends only as far back as those known questions require; unrelated older questions are not imported. Very large questions and capacity limits produce terminal notices. Partial question answers are kept privately for up to seven days and restored only when stable identity and question contents match. A rejected native input remains retryable; accepted or uncertain input is not automatically repeated.
 ## Recovering approval cards

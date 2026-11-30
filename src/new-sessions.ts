@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { allowedSessionDirectory, newSessionDefaults, type Config } from './config.js';
 import { RpcError } from './codex.js';
+import { ClearSettingsError } from './clear-settings.js';
 import { TelegramError } from './telegram.js';
 import { State, type NewSessionOperation, type NewSessionPhase } from './state.js';
 import { Topics } from './topics.js';
@@ -13,6 +14,7 @@ import { integer, object, string, type Binding, type Codex, type Json, type Keyb
 const LIFETIME = 10 * 60_000;
 const PAGE = 7;
 const MARKER = 'codex-telegram-relay:new:';
+const nativeDrive = (path: string): string => process.platform === 'win32' ? path.replace(/^[a-z]:/u, drive => drive.toUpperCase()) : path;
 const active: NewSessionPhase[] = ['checking', 'preparing', 'starting', 'uncertain', 'known', 'persisted', 'topic'];
 const clean = (text: string): string => Array.from(text.replace(/[\x00-\x1f\x7f]/gu, ' ').replace(/\s+/gu, ' ').trim()).slice(0, 70).join('');
 const inside = (child: string, root: string): boolean => {
@@ -24,6 +26,7 @@ const inside = (child: string, root: string): boolean => {
 export class NewSessions {
   private working = false;
   private closed = false;
+  private cleaning = false;
   private restoreAfter = new Map<string, number>();
   private pendingTopicBind: { id: string; attempt: number; expires: number } | undefined;
   constructor(private readonly config: Config, private readonly state: State, private readonly codex: Codex,
@@ -34,7 +37,8 @@ export class NewSessions {
   close(): void { this.closed = true; }
   clearPendingBind(): void { this.pendingTopicBind = undefined; }
   async clear(binding: Binding): Promise<void> {
-    if (!this.creationEnabled() || !this.codex.createThread || !this.codex.setThreadName || !this.codex.nonArchivedThread || !this.codex.findCreatedThread) {
+    if (!this.creationEnabled() || !this.codex.createThread || !this.codex.setThreadName || !this.codex.nonArchivedThread || !this.codex.findCreatedThread ||
+        !this.codex.captureClearSettings || !this.codex.validateClearSettings || !this.codex.clearSettingsCurrent || !this.codex.unsubscribe) {
       this.notice(binding.topicId, 'Session creation is unavailable. Check Codex and local relay settings.'); return;
     }
     if (this.state.newSessions(active).some(op => op.topicId === binding.topicId)) {
@@ -59,11 +63,14 @@ export class NewSessions {
         this.state.changeNewSession(id, 'checking', { status: 'failed' });
         this.notice(binding.topicId, `Cannot clear this session now. ${blocker}`); return;
       }
-      this.state.changeNewSession(id, 'checking', { status: 'preparing' });
+      const clearSettings = await this.codex.captureClearSettings(binding.threadId, binding.cwd);
+      if (!this.operationAllowed(op) || await this.clearBlocker(binding)) throw new Error('The session changed during the permissions check.');
+      this.state.changeNewSession(id, 'checking', { status: 'preparing', clearSettings });
       this.notice(binding.topicId, 'Starting a fresh conversation in this topic. Telegram history and the previous Codex session are preserved.');
-    } catch {
+    } catch (error) {
       this.state.changeNewSession(id, 'checking', { status: 'failed' });
-      this.notice(binding.topicId, 'Could not verify the current session. No new conversation was created; retry /clear when Codex is available.');
+      this.notice(binding.topicId, error instanceof Error && error.message.includes('original session was preserved') ? error.message :
+        'Could not verify the current session permissions. No new conversation was created; retry /clear when Codex is available.');
     }
   }
   async recoverOwned(threadId: string): Promise<boolean> {
@@ -88,13 +95,23 @@ export class NewSessions {
     try { this.verify(thread, op); } catch { return; }
     this.state.changeNewSession(op.id, op.status, { threadId: string(thread.id) });
   }
+  observeTurn(threadId: string): void {
+    if (this.closed || !threadId) return;
+    const op = this.state.findNewSession('threadId', threadId);
+    if (op?.reset && !op.candidateUsed && !['ready', 'cancelled'].includes(op.status)) {
+      this.state.changeNewSession(op.id, op.status, { candidateUsed: true });
+    }
+  }
   busy(threadId: string, marker?: string): boolean {
     const op = this.state.findNewSession('threadId', threadId) ?? (marker?.startsWith(MARKER) ? this.state.newSession(marker.slice(MARKER.length)) : undefined);
-    return !!op && !['ready', 'failed', 'cancelled'].includes(op.status);
+    if (!op || op.status === 'ready') return false;
+    // A failed creation still owns its reserved topic. Discovery must not replace it.
+    if (op.status === 'failed' || op.status === 'cancelled') return !this.state.binding(threadId) && (!!op.threadId || !!op.targetTopic);
+    return true;
   }
 
   async open(topicId: number | null, text: string): Promise<void> {
-    if (text !== '/new') { this.notice(topicId, 'Use /new without arguments and choose an option with the buttons.'); return; }
+    const argument = text.slice('/new'.length).trim();
     if (this.config.newSessions?.enabled === false) { this.notice(topicId, 'Session creation is disabled locally. Existing conversations remain available.'); return; }
     if (!this.codex.createThread || !this.codex.setThreadName || !this.codex.nonArchivedThread || !this.codex.findCreatedThread) {
       this.notice(topicId, 'This Codex connection does not support session creation.'); return;
@@ -108,11 +125,25 @@ export class NewSessions {
     if (pending) { this.notice(topicId, pending.status === 'uncertain' ?
       'The previous creation outcome is unknown. The relay is checking Codex without repeating creation. Check Codex locally.' :
       'A session is already being created for this menu. Please wait; creation will not be repeated.'); return; }
+    const project = argument ? this.projectFromText(argument) : undefined;
+    if (argument && !project) {
+      this.notice(topicId, 'Use a project folder path allowed by local relay settings. Windows: /new D:/code/project. macOS: /new /Users/name/code/project or /new ~/code/project. Paths with spaces may be quoted.'); return;
+    }
     for (const op of this.state.newSessions(['selecting']).filter(op => op.topicId === topicId || op.expires < Date.now())) {
       this.state.changeNewSession(op.id, 'selecting', { status: 'cancelled' }); this.state.cancelPrompt(op.menuKey);
     }
     if (this.state.newSessions([...active, 'selecting']).length >= 64) {
       this.notice(topicId, 'Too many open menus or pending session creations. Complete them and retry /new.'); return;
+    }
+    if (project) {
+      const id = randomUUID();
+      const createDirectory = !existsSync(project);
+      const op: NewSessionOperation = { id, status: 'selecting', topicId, menuKey: `notice/new-menu/${id}`, token: randomBytes(16).toString('hex'),
+        expires: Date.now() + LIFETIME, choices: [{ cwd: project, label: createDirectory ? 'Create folder and open' : 'Open session', kind: 'project' }],
+        page: 0, topicFirst: true, explicitProject: true, createDirectory, kind: 'project', root: project, cwd: project };
+      this.state.createNewSession(op);
+      this.state.enqueueOwnerNotice(op.menuKey, topicId, createDirectory ? `The folder does not exist:\n${project}\n\nCreate it and open a session here?` :
+        `Open a session in this folder?\n${project}`, this.keyboard(op)); return;
     }
     const choices: NewSessionOperation['choices'] = [];
     const scratch = this.config.newSessions?.scratchRoot;
@@ -131,8 +162,9 @@ export class NewSessions {
     const op: NewSessionOperation = { id, status: 'selecting', topicId, menuKey: `notice/new-menu/${id}`, token: randomBytes(16).toString('hex'),
       expires: Date.now() + LIFETIME, choices, page: 0, topicFirst: true };
     this.state.createNewSession(op);
-    if (this.screens) this.screens.enqueue(op.menuKey, topicId, 'Where should the new conversation start?', this.keyboard(op), { kind: 'menu', title: 'New conversation', editable: true }, true);
-    else this.state.enqueueOwnerNotice(op.menuKey, topicId, 'Where should the new conversation start?', this.keyboard(op));
+    const prompt = 'Where should the new conversation start?\nOr send /new followed by a project folder path (Windows: D:/code/project; macOS: ~/code/project).';
+    if (this.screens) this.screens.enqueue(op.menuKey, topicId, prompt, this.keyboard(op), { kind: 'menu', title: 'New conversation', editable: true }, true);
+    else this.state.enqueueOwnerNotice(op.menuKey, topicId, prompt, this.keyboard(op));
   }
 
   private keyboard(op: NewSessionOperation): Json {
@@ -183,7 +215,9 @@ export class NewSessions {
       return;
     }
     const choice = op.choices[Number(action)];
-    if (!choice || this.config.newSessions?.enabled === false || !this.choiceAllowed(choice.cwd, choice.kind)) { await this.edit(op, 'This directory is no longer allowed. Send /new.'); return; }
+    if (!choice || this.config.newSessions?.enabled === false || !(op.explicitProject ? this.explicitProjectAllowed(choice.cwd, op.createDirectory === true) : this.choiceAllowed(choice.cwd, choice.kind))) {
+      await this.edit(op, 'This directory is no longer allowed. Send /new.'); return;
+    }
     const next = this.state.changeNewSession(op.id, 'selecting', { status: 'preparing', choices: [], kind: choice.kind, root: choice.cwd,
       cwd: choice.kind === 'scratch' ? join(choice.cwd, op.id) : choice.cwd, topicFirst: op.topicFirst ?? true });
     if (next) await this.edit(next, next.topicFirst ? 'Creating Telegram topic…' : 'Creating session…');
@@ -281,7 +315,7 @@ export class NewSessions {
     const result = new Set<string>();
     for (const path of paths) {
       try {
-        const canonical = realpathSync(path); const scratch = this.config.newSessions?.scratchRoot;
+        const canonical = realpathSync(nativeDrive(path)); const scratch = this.config.newSessions?.scratchRoot;
         // Only eligible projects participate in workspace-overlap checks. A home
         // directory containing private state is not a project and cannot hide scratch.
         if (!this.state.ownsScratch(canonical) && (!scratch || !inside(canonical, scratch)) && this.validRoot(canonical, false)) result.add(canonical);
@@ -314,13 +348,38 @@ export class NewSessions {
   private choiceAllowed(root: string, kind: 'scratch' | 'project'): boolean {
     return (kind === 'scratch' ? this.config.newSessions?.scratchRoot === root : this.projectPaths().includes(root)) === true && this.validRoot(root, kind === 'scratch');
   }
+  private projectFromText(argument: string): string | undefined {
+    try {
+      if (argument.length > 4096 || /[\x00-\x1f\x7f]/u.test(argument)) return;
+      let path = argument;
+      if (path.length > 1 && (path.startsWith('"') && path.endsWith('"') || path.startsWith("'") && path.endsWith("'"))) path = path.slice(1, -1);
+      if (path === '~') path = homedir();
+      else if (path.startsWith('~/') || process.platform === 'win32' && path.startsWith('~\\')) path = join(homedir(), path.slice(2));
+      // On Windows, /folder and C:folder depend on an implicit drive or cwd.
+      if (!isAbsolute(path) || process.platform === 'win32' && !/^(?:[a-z]:[\\/]|[\\/]{2})/iu.test(path)) return;
+      const absolute = resolve(nativeDrive(path));
+      let ancestor = absolute;
+      while (!existsSync(ancestor)) { const parent = dirname(ancestor); if (parent === ancestor) return; ancestor = parent; }
+      const canonical = join(realpathSync(ancestor), relative(ancestor, absolute));
+      return this.explicitProjectAllowed(canonical, true) ? canonical : undefined;
+    } catch { return; }
+  }
+  private explicitProjectAllowed(path: string, allowMissing = false): boolean {
+    const scratch = this.config.newSessions?.scratchRoot;
+    let ancestor = path;
+    while (allowMissing && !existsSync(ancestor)) { const parent = dirname(ancestor); if (parent === ancestor) return false; ancestor = parent; }
+    return this.validRoot(path, false, allowMissing) && allowedSessionDirectory(ancestor, this.config) &&
+      !this.state.ownsScratch(path) && (!scratch || !inside(path, scratch));
+  }
   private operationAllowed(op: NewSessionOperation): boolean {
     if (op.reset) return !!op.cwd && op.cwd === op.reset.cwd && this.validRoot(op.cwd, false) &&
       !this.config.ignoredThreadIds?.includes(op.reset.threadId) && (!op.threadId || !this.config.ignoredThreadIds?.includes(op.threadId)) &&
       allowedSessionDirectory(op.cwd, this.config, this.state.ownsScratch(op.cwd, op.reset.threadId));
-    if (!op.root || !op.cwd || !op.kind || !this.choiceAllowed(op.root, op.kind)) return false;
+    if (!op.root || !op.cwd || !op.kind) return false;
+    const allowMissing = op.createDirectory === true && !op.threadId && ['selecting', 'preparing'].includes(op.status);
+    if (op.explicitProject ? op.kind !== 'project' || !this.explicitProjectAllowed(op.root, allowMissing) : !this.choiceAllowed(op.root, op.kind)) return false;
     if (op.threadId && this.config.ignoredThreadIds?.includes(op.threadId)) return false;
-    if (op.kind === 'project') return op.cwd === op.root && allowedSessionDirectory(op.cwd, this.config);
+    if (op.kind === 'project') return op.cwd === op.root && (allowMissing || allowedSessionDirectory(op.cwd, this.config));
     return op.cwd === join(op.root, op.id) && (!existsSync(op.cwd) || !lstatSync(op.cwd).isSymbolicLink() && realpathSync(op.cwd) === op.cwd);
   }
   private creationEnabled(): boolean { return this.config.newSessions?.enabled !== false; }
@@ -336,10 +395,35 @@ export class NewSessions {
   async tick(): Promise<void> {
     if (this.working || this.closed) return;
     const op = this.state.newSessions(active).find(item => item.status !== 'checking' && (item.retryAt ?? 0) <= Date.now());
-    if (!op) return;
-    this.working = true;
-    try { await this.advance(op); }
-    finally { this.working = false; }
+    if (op) {
+      this.working = true;
+      try { await this.advance(op); }
+      finally { this.working = false; }
+    }
+    await this.cleanupSubscriptions();
+  }
+
+  private async cleanupSubscriptions(): Promise<void> {
+    if (this.cleaning || this.closed || !this.codex.unsubscribe) return;
+    this.cleaning = true;
+    try {
+      const pending = this.state.pendingUnsubscribes()[0];
+      if (!pending || this.state.binding(pending.threadId)) return;
+      try {
+        await this.codex.unsubscribe(pending.threadId);
+        if (!this.closed) this.state.completeUnsubscribe(pending.threadId);
+      } catch { if (!this.closed) this.state.deferUnsubscribe(pending.threadId); }
+    } finally { this.cleaning = false; }
+  }
+
+  private async checkClearSettings(op: NewSessionOperation): Promise<void> {
+    if (!op.reset || !op.clearSettings || !this.codex.captureClearSettings || !this.codex.clearSettingsCurrent) {
+      throw new ClearSettingsError('A verified permissions snapshot is required. The original session was preserved.');
+    }
+    const current = await this.codex.captureClearSettings(op.reset.threadId, op.reset.cwd);
+    if (current.fingerprint !== op.clearSettings.fingerprint || !this.codex.clearSettingsCurrent(op.reset.threadId, op.clearSettings)) {
+      throw new ClearSettingsError('Permissions changed during /clear. Restore the selected permissions before retrying; the original session was preserved.');
+    }
   }
 
   private async advance(initial: NewSessionOperation): Promise<void> {
@@ -356,6 +440,18 @@ export class NewSessions {
         const loaded = await this.codex.list(session => !this.state.retiredSession(session.id) && !this.config.ignoredThreadIds?.includes(session.id) &&
           allowedSessionDirectory(session.cwd, this.config, this.state.ownsScratch(session.cwd, session.id)));
         if (loaded.length >= 64) throw new Error('The limit of 64 attached sessions has been reached. Free a slot before using /new.');
+        if (this.closed) return;
+        if (!this.creationEnabled() || !this.operationAllowed(op)) throw new Error('The directory is no longer allowed.');
+        if (op.explicitProject && op.createDirectory && !existsSync(op.cwd!)) {
+          try { mkdirSync(op.cwd!, { recursive: true, mode: 0o700 }); }
+          catch {
+            save({ status: 'failed', error: 'The project folder could not be created.' });
+            const text = 'The project folder could not be created. Check the path and filesystem permissions on the relay computer.';
+            if (!await this.edit(op, text)) this.notice(op.topicId, text);
+            return;
+          }
+          if (!this.operationAllowed(op)) throw new Error('The project folder changed before creation.');
+        }
         if (op.kind === 'scratch' && !op.reset) { if (!existsSync(op.cwd!)) mkdirSync(op.cwd!, { mode: 0o700 }); if (!this.operationAllowed(op)) throw new Error('The working directory changed.'); }
         if (this.closed) return;
         if (op.topicFirst && !op.reset) {
@@ -367,9 +463,13 @@ export class NewSessions {
         }
         if (op.reset && await this.clearBlocker(op.reset)) { save({ retryAt: Date.now() + 5000 }); return; }
         if (this.closed || !this.creationEnabled() || !this.operationAllowed(op)) throw new Error('Session creation or its directory is no longer allowed. No Codex session was created.');
+        if (op.reset) {
+          await this.checkClearSettings(op);
+          if (this.closed || !this.creationEnabled() || !this.operationAllowed(op) || this.state.topic(op.reset.topicId)?.threadId !== op.reset.threadId) throw new Error('The original topic changed before creation.');
+        }
         save({ status: 'starting' });
         let thread: Json;
-        try { thread = await this.codex.createThread!(op.cwd!, MARKER + op.id, op.reset ? 'clear' : undefined); }
+        try { thread = await this.codex.createThread!(op.cwd!, MARKER + op.id, op.reset ? 'clear' : undefined, op.clearSettings); }
         catch (error) {
           if (error instanceof RpcError && !error.uncertain && !this.state.newSession(op.id)?.threadId) {
             save({ status: 'failed', error: 'Codex rejected session creation.' }); throw error;
@@ -413,6 +513,14 @@ export class NewSessions {
             this.state.enqueueOwnerNotice(`notice/clear-wait/${op.id}`, op.topicId, 'The new conversation is saved. Waiting for the previous session and its deliveries to become idle before switching this topic. No replacement will be created.');
             return;
           }
+          const attached = await this.codex.attach(op.threadId!); this.verify(attached, op);
+          if (!op.clearSettings || !this.codex.validateClearSettings || !this.codex.clearSettingsCurrent) throw new ClearSettingsError('A verified permissions snapshot is required. The original session was preserved.');
+          await this.codex.validateClearSettings(op.threadId!, op.clearSettings);
+          await this.checkClearSettings(op);
+          if (await this.clearBlocker(op.reset)) { save({ retryAt: Date.now() + 5000 }); return; }
+          if ((await this.codex.turns(op.threadId!)).length || this.state.newSession(op.id)?.candidateUsed) throw new ClearSettingsError('The replacement conversation already contains a task. The original session was preserved.');
+          if (this.closed || !this.operationAllowed(op) || !this.codex.clearSettingsCurrent(op.threadId!, op.clearSettings) ||
+              !this.codex.clearSettingsCurrent(op.reset.threadId, op.clearSettings)) throw new ClearSettingsError('Permissions or access changed before switching. The original session was preserved.');
           this.state.resetTopic(op);
         }
         if (op.targetTopic && !this.state.binding(op.threadId!)) {
@@ -426,12 +534,18 @@ export class NewSessions {
           save({ retryAt: topic?.status === 'retry' ? topic.retryAt : Date.now() + 10_000 }); return;
         }
         await this.connected(binding);
-        this.state.enqueue(`new-ready/${op.id}`, binding.topicId, op.reset ? `Fresh conversation started.\nSession: ${binding.threadId}\n\nTelegram history is preserved. An open terminal remains on the previous session. Model and permissions use this project's Codex defaults. Send the first task.` :
+        this.state.enqueue(`new-ready/${op.id}`, binding.topicId, op.reset ? `Fresh conversation started.\nSession: ${binding.threadId}\n\nTelegram history and selected permissions are preserved. An open terminal remains on the previous session. Model settings use this project's Codex defaults. Send the first task.` :
           op.kind === 'scratch' ? 'New conversation without a project. Send a question or task.' : 'Session created. Send the first task.');
         save({ status: 'ready', retryAt: 0 });
         if (!op.reset) await this.edit(op, `Session created: ${binding.title}. Open the new topic and send the first task.`);
       }
     } catch (error) {
+      if (error instanceof ClearSettingsError && op.reset && this.state.binding(op.reset.threadId)) {
+        save({ status: 'failed', error: error.message });
+        this.state.enqueueOwnerNotice(`notice/clear-settings/${op.id}`, op.topicId, error.message +
+          (op.threadId ? ` Session ${op.threadId} is saved; no additional conversation will be created.` : ' No new conversation was created.'));
+        return;
+      }
       if (op.status === 'uncertain' || op.status === 'starting') {
         save({ status: 'uncertain', retryAt: Date.now() + 30_000 }); await this.reportUnknown(op); return;
       }
@@ -452,17 +566,18 @@ export class NewSessions {
   }
 
   /** Load only recorded, non-archived relay-owned sessions, leaving ordinary discovery unchanged. */
-  async restore(loadedIds: readonly string[]): Promise<boolean> {
+  async restore(loadedIds: readonly string[], closing: ReadonlySet<string>): Promise<boolean> {
     if (!this.codex.nonArchivedThread || this.closed) return false;
     let changed = false;
     const loaded = new Set(loadedIds);
     for (const op of this.state.newSessions(['ready']).filter(item => item.threadId && !this.state.retiredSession(item.threadId) &&
-      !loaded.has(item.threadId) && (this.restoreAfter.get(item.threadId) ?? 0) <= Date.now()).slice(0, Math.max(0, 64 - loaded.size))) {
+      !loaded.has(item.threadId) && !closing.has(item.threadId) && (this.restoreAfter.get(item.threadId) ?? 0) <= Date.now()).slice(0, Math.max(0, 64 - loaded.size))) {
       if (!this.operationAllowed(op)) continue;
       this.restoreAfter.set(op.threadId!, Date.now() + 30_000);
       try {
+        const wasArchived = this.state.archivedSession(op.threadId!);
         const saved = await this.codex.nonArchivedThread(op.threadId!);
-        if (!saved) continue;
+        if (!saved || closing.has(op.threadId!) || (!wasArchived && this.state.archivedSession(op.threadId!))) continue;
         this.verify(saved, op);
         const binding = this.state.binding(op.threadId!);
         if (binding) { await this.connected(binding); changed = true; }
