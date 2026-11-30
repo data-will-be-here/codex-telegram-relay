@@ -827,7 +827,14 @@ export class State {
     const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
     this.db.prepare("DELETE FROM incoming WHERE at<? AND status IN ('done','rejected')").run(cutoff);
     this.db.prepare("DELETE FROM agent_restarts WHERE json_extract(payload,'$.at')<? AND status IN ('sent','failed','dismissed')").run(cutoff);
-    this.db.prepare("DELETE FROM outbox WHERE at<? AND status IN ('sent','cancelled','pin-uncertain') AND key NOT IN (SELECT c.deliveryKey FROM approval_cards c JOIN approval_requests r ON r.identity=c.requestIdentity WHERE r.status IN ('pending','consumed'))").run(cutoff);
+    // The sent recovery card identifies both the attempt and the message allowed to recover it.
+    this.db.prepare(`DELETE FROM outbox
+      WHERE at<? AND status IN ('sent','cancelled','pin-uncertain')
+        AND key NOT IN (SELECT c.deliveryKey FROM approval_cards c JOIN approval_requests r ON r.identity=c.requestIdentity
+          WHERE r.status IN ('pending','consumed'))
+        AND NOT (status='sent' AND key IN (
+          SELECT 'topic-problem/' || attempt FROM topic_operations WHERE status IN ('failed','uncertain')
+        ))`).run(cutoff);
     this.db.prepare("DELETE FROM approval_cards WHERE at<? AND requestIdentity IN (SELECT identity FROM approval_requests WHERE status='resolved') AND deliveryKey NOT IN (SELECT key FROM outbox WHERE status='uncertain')").run(cutoff);
     this.db.prepare("DELETE FROM approval_requests WHERE status='resolved' AND at<? AND identity NOT IN (SELECT requestIdentity FROM approval_cards)").run(cutoff);
     this.db.prepare('DELETE FROM async_answers WHERE at<? AND threadId NOT IN (SELECT threadId FROM host_watch)').run(cutoff);

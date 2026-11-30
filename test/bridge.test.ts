@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { fixture, message, click, messageBody, approvalBody } from './helpers.js';
+import { fixture, message, click, messageBody, approvalBody, FakeCodex, FakeTelegram, temporary } from './helpers.js';
 import { Bridge } from '../src/bridge.js';
+import { State } from '../src/state.js';
 import { Outbox, TelegramError } from '../src/telegram.js';
 import { RpcError } from '../src/codex.js';
 import { array, object, string } from '../src/types.js';
@@ -758,6 +759,90 @@ test('ambiguous topic creation is not repeated; the owner can bind the already c
     assert.equal(f.telegram.calls.filter(c => c.method === 'createForumTopic').length, 3);
   } finally { f.close(); }
 });
+
+for (const status of ['failed', 'uncertain'] as const) {
+  test(`topic creation marked ${status} keeps one recovery card through retention and relay restarts`, async t => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const temp = temporary();
+    const home = join(temp.dir, 'relay');
+    const project = join(temp.dir, 'project');
+    mkdirSync(project);
+    const config = { version: 1 as const, ownerId: 42, roots: [project], codexBinary: process.execPath };
+    const codex = new FakeCodex();
+    codex.sessions = [{ id: 'thread-new', cwd: project, name: 'New', status: 'idle' }];
+    const telegram = new FakeTelegram();
+    const call = telegram.call.bind(telegram);
+    let creates = 0;
+    telegram.call = async (method, params = {}) => {
+      if (method !== 'createForumTopic') return call(method, params);
+      creates++;
+      if (status === 'failed') throw new TelegramError('Bad Request: Invalid topic', 400);
+      await call(method, params);
+      throw new TelegramError('Created, response lost', 0);
+    };
+    let state = new State(home);
+    let bridge = new Bridge(config, state, codex, telegram);
+    const drain = async () => {
+      const outbox = new Outbox(state, telegram, config, 0);
+      while (await outbox.flushOne()) { /* Deliver notices. */ }
+    };
+    const cards = () => telegram.sent().filter(item => messageBody(item).includes('Choose an action below.'));
+    try {
+      await bridge.discover();
+      await drain();
+      assert.equal(cards().length, 1);
+      assert.equal(creates, 1);
+      const messageId = telegram.message;
+      const operation = state.topicOperation('thread-new')!;
+      const key = `topic-problem/${operation.attempt}`;
+      assert.equal(operation.status, status);
+      const buttons = array(object(cards()[0]!.reply_markup).inline_keyboard).flat().map(object);
+      const action = status === 'uncertain' ? ':b' : ':r';
+      const button = buttons.find(item => string(item.callback_data).endsWith(action));
+      assert.ok(button);
+      state.enqueueOwnerNotice('notice/ordinary', null, 'Ordinary notice.');
+      await drain();
+      assert.ok(state.promptMessage('notice/ordinary'));
+
+      for (let week = 0; week < 2; week++) {
+        t.mock.timers.setTime(Date.now() + 8 * 24 * 60 * 60_000);
+        state.prune();
+        bridge.close(); state.close();
+        state = new State(home);
+        bridge = new Bridge(config, state, codex, telegram);
+        await bridge.discover();
+        await drain();
+        assert.equal(cards().length, 1, 'cleanup and restart must not resend a recovery card');
+        assert.equal(creates, 1);
+      }
+      assert.equal(state.promptMessage('notice/ordinary'), undefined);
+
+      const selectRecovery = (update: number) => {
+        const event = click(update, string(button.callback_data));
+        const source = object(object(event.callback_query).message);
+        source.message_id = messageId;
+        delete source.message_thread_id;
+        return bridge.update(event);
+      };
+      await selectRecovery(1);
+      if (status === 'uncertain') {
+        await bridge.update(message(2, telegram.topic, '/bind'));
+        assert.equal(state.binding('thread-new')?.topicId, telegram.topic);
+        assert.equal(creates, 1);
+      } else {
+        await drain();
+        assert.equal(creates, 2, 'the original button explicitly starts one new attempt');
+        assert.notEqual(state.topicOperation('thread-new')?.attempt, operation.attempt);
+        assert.equal(cards().length, 2, 'the new failure has its own recovery card');
+      }
+      state.prune();
+      assert.equal(state.promptMessage(key), undefined, 'a resolved or superseded card can expire');
+      await selectRecovery(3);
+      assert.equal(creates, status === 'uncertain' ? 1 : 2);
+      assert.deepEqual(codex.writes, []);
+    } finally { bridge.close(); state.close(); temp.close(); }
+  });
+}
 
 test('a missing Telegram topic is recreated and its undelivered answer moves to the replacement topic', async () => {
   const f = await fixture();
