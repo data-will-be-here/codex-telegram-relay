@@ -35,7 +35,7 @@ Install Codex Telegram Relay on my computer: https://github.com/data-will-be-her
 Follow the README's "Agent-assisted installation" instructions. Before pairing or starting the relay, explain the remote-control risk and recommend the Telegram account/device protections in that workflow. Explain automatic discovery versus selected projects and ask which mode I want before configuring it. Complete local installation and help me pair my own Telegram bot. If the installed release supports file exports, offer to help add artifact-delivery instructions to my AGENTS.md. I will enter the token locally with hidden input; do not ask me to paste it into this chat.
 ```
 
-[Public preview v0.1.23](https://github.com/data-will-be-here/codex-telegram-relay/releases/tag/v0.1.23). Rename the current topic with `/rename`: type its new name in your next message, without using Reply, or choose Cancel / Restore default. Custom names survive restart, topic recovery and `/clear`; native session names and task labels are preserved. Available in Classic and Widgets, including unloaded native sessions. Fresh installations start in Widgets; upgrades retain their view, pairing and topics. Interactive Git installations offer startup updates with `Update now? [Y/n]`, staged builds and private backups. Qualified with Codex CLI 0.166.0; see the compatibility limits below.
+[Public preview v0.1.24](https://github.com/data-will-be-here/codex-telegram-relay/releases/tag/v0.1.24) adds `/close` to unload and archive idle sessions from one Telegram menu. Use `/new PATH` to confirm a project folder, `/stop` to interrupt the current turn, and `/clear` to start fresh with supported permissions carried over. Accepted messages receive a 👀 reaction. `/status` and `doctor` show the relay, proxy and daemon versions separately. Session lifecycle checks ran on Windows with Codex 0.172.0.
 
 `main` is the release branch; ongoing development and contribution PRs use `dev`. Install a version tag as shown below for a reproducible release.
 
@@ -86,7 +86,7 @@ Install from the GitHub source release. No npm registry package is published.
 > **Account security:** This bot is remote control of Codex. Anyone controlling your paired Telegram account can act within the connected sessions' permissions and may obtain readable files or their contents. Protect the account, bot token and computer/server. Enable Telegram's cloud password (Two-Step Verification), an app passcode with auto-lock, and a device screen lock; review active sessions. The cloud password protects new logins, not an already unlocked session. See the [security guidance](SECURITY.md#protect-the-account-you-pair).
 
 ```sh
-git clone --branch v0.1.23 https://github.com/data-will-be-here/codex-telegram-relay.git
+git clone --branch v0.1.24 https://github.com/data-will-be-here/codex-telegram-relay.git
 cd codex-telegram-relay
 npm ci
 npm start -- doctor
@@ -117,7 +117,7 @@ codex-telegram-relay start
 
 ### Upgrade an existing installation
 
-**Before upgrading to v0.1.23, stop the relay and back up its complete private state directory** (including SQLite sidecar files, configuration and pairing). Keep that backup private. State introduced in v0.1.21 stores per-turn task labels and persists review/settings screen plans alongside widget/table/file delivery progress, status snapshots and new-session/reset state. **In-place downgrade to v0.1.19 or older is unsupported even after queues drain**: old code cannot use the upgraded database layout. Do not use an older release to handle pending v0.1.22 screen deliveries, approval Details or pin jobs. For rollback, stop every relay process and restore a compatible pre-upgrade backup; restoring it does not undo later Telegram/Codex actions, so reconcile post-backup deliveries and sessions before restarting. Prefer a forward fix if newer state must be preserved.
+**Before upgrading to v0.1.24, stop the relay and back up its complete private state directory** (including SQLite sidecar files, configuration and pairing). Keep that backup private. State introduced in v0.1.21 stores per-turn task labels and persists review/settings screen plans alongside widget/table/file delivery progress, status snapshots and new-session/reset state. **In-place downgrade to v0.1.19 or older is unsupported even after queues drain**: old code cannot use the upgraded database layout. Do not use an older release to handle pending v0.1.22 screen deliveries, approval Details or pin jobs. For rollback, stop every relay process and restore a compatible pre-upgrade backup; restoring it does not undo later Telegram/Codex actions, so reconcile post-backup deliveries and sessions before restarting. Prefer a forward fix if newer state must be preserved.
 
 Since v0.1.20, newly opened sessions wait for their first local Codex message before the relay creates a topic. Existing saved topics explain this waiting state instead of reporting a connection failure. Readiness is retried automatically without submitting or replaying instructions.
 

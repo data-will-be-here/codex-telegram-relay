@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.24 — 2026-11-30
+
+- Add `/close` to unload a selected idle Codex session and archive its history while keeping the Telegram topic and messages. List sessions oldest first, omit missing and archived sessions, and refresh the same menu after each closure. Saved unloaded sessions remain eligible.
 
 - Let a new Telegram message continue its existing Codex session when the previous turn failed and left a `systemError` status, including after a usage limit resets.
 - React with 👀 on the original Telegram message after accepting text, attachments or answers for Codex. The reaction adds no chat message.
