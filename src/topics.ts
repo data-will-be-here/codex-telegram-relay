@@ -27,7 +27,7 @@ export class Topics {
     if (binding && !previous) return this.syncTitle(binding, session);
     const title = binding?.customTitle ?? topicTitle(session);
     const attempt = this.state.beginTopic(session.id, session.cwd, title);
-    if (!attempt) { if (previous?.status === 'uncertain' || previous?.status === 'failed') this.problem(previous.threadId); return undefined; }
+    if (!attempt) { this.queueRecoveryNotice(session.id); return undefined; }
     let topicId: number;
     try {
       const result = object(await this.telegram.call('createForumTopic', { chat_id: this.config.ownerId, name: title }));
@@ -44,7 +44,7 @@ export class Topics {
         const summary = error instanceof TelegramError ? `Telegram topic request failed (${error.status}${code ? ', ' + code : ''}).` : 'Topic creation was not confirmed.';
         const rejected = error instanceof TelegramError && error.status >= 400 && error.status < 500 && code !== 'BOT_TOPIC_WRONG_HOME';
         this.state.topicResult(session.id, attempt.attempt, rejected ? 'failed' : 'uncertain', 0, summary);
-        this.problem(session.id);
+        this.queueRecoveryNotice(session.id);
       }
       return undefined;
     }
@@ -189,8 +189,10 @@ export class Topics {
         [{ text: 'Topic did not appear — create again', callback_data: `recover:${token}:r` }],
       ] } };
   }
-  private problem(threadId: string): void {
-    const op = this.state.topicOperation(threadId)!; const prompt = this.recovery(threadId);
+  queueRecoveryNotice(threadId: string): void {
+    const op = this.state.topicOperation(threadId);
+    if (op?.status !== 'failed' && op?.status !== 'uncertain') return;
+    const prompt = this.recovery(threadId);
     this.state.enqueue(`topic-problem/${op.attempt}`, null, prompt.text, prompt.markup, op.cwd, threadId);
   }
 }

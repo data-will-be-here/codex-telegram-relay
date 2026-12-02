@@ -7,7 +7,7 @@ import { allowedSessionDirectory, newSessionDefaults, type Config } from './conf
 import { RpcError } from './codex.js';
 import { ClearSettingsError } from './clear-settings.js';
 import { TelegramError } from './telegram.js';
-import { State, type NewSessionOperation, type NewSessionPhase } from './state.js';
+import { State, type NewSessionOperation, type NewSessionPhase, type TopicOperation } from './state.js';
 import { Topics } from './topics.js';
 import { integer, object, string, type Binding, type Codex, type Json, type Keyboard, type Telegram } from './types.js';
 
@@ -16,6 +16,7 @@ const PAGE = 7;
 const MARKER = 'codex-telegram-relay:new:';
 const nativeDrive = (path: string): string => process.platform === 'win32' ? path.replace(/^[a-z]:/u, drive => drive.toUpperCase()) : path;
 const active: NewSessionPhase[] = ['checking', 'preparing', 'starting', 'uncertain', 'known', 'persisted', 'topic'];
+const recoveryReportKey = (topic: TopicOperation): string => `${topic.attempt}/${topic.status}`;
 const clean = (text: string): string => Array.from(text.replace(/[\x00-\x1f\x7f]/gu, ' ').replace(/\s+/gu, ' ').trim()).slice(0, 70).join('');
 const inside = (child: string, root: string): boolean => {
   const diff = relative(root, child);
@@ -295,7 +296,7 @@ export class NewSessions {
   private async reportTopic(op: NewSessionOperation, force = false): Promise<boolean> {
     const topic = op.threadId ? this.state.topicOperation(op.threadId) : undefined;
     if (!topic || !['failed', 'uncertain'].includes(topic.status)) return false;
-    const reportKey = `${topic.attempt}/${topic.status}`;
+    const reportKey = recoveryReportKey(topic);
     if (!force && op.reportedTopicAttempt === reportKey) return true;
     const prompt = this.topics.recovery(topic.threadId);
     const text = `Codex session created: ${op.name || op.threadId}.\n${op.threadId}\nA Telegram topic is still required.\n\n${prompt.text}`;
@@ -392,9 +393,20 @@ export class NewSessions {
         !['cli', 'vscode', 'appServer'].includes(string(thread.source))) throw new Error('Codex returned an ineligible session. Creation will not be repeated.');
   }
 
+  private topicAwaitingRecovery(op: NewSessionOperation): TopicOperation | undefined {
+    if (op.status !== 'topic' || op.reset || !op.threadId) return;
+    const topic = this.state.topicOperation(op.threadId);
+    if (topic?.status === 'failed' || topic?.status === 'uncertain') return topic;
+  }
+
   async tick(): Promise<void> {
     if (this.working || this.closed) return;
-    const op = this.state.newSessions(active).find(item => item.status !== 'checking' && (item.retryAt ?? 0) <= Date.now());
+    const now = Date.now();
+    const op = this.state.newSessions(active).find(item => {
+      if (item.status === 'checking' || (item.retryAt ?? 0) > now) return false;
+      const topic = this.topicAwaitingRecovery(item);
+      return !topic || item.reportedTopicAttempt !== recoveryReportKey(topic) || !this.state.deliveryExists(`topic-problem/${topic.attempt}`);
+    });
     if (op) {
       this.working = true;
       try { await this.advance(op); }
@@ -434,6 +446,12 @@ export class NewSessions {
     };
     try {
       if (!this.creationEnabled() || !this.operationAllowed(op)) throw new Error('The directory was removed, changed or is no longer allowed. Check settings locally.');
+      const recovery = this.topicAwaitingRecovery(op);
+      if (recovery) {
+        this.topics.queueRecoveryNotice(recovery.threadId);
+        await this.reportTopic(op);
+        return;
+      }
       if (op.status === 'preparing') {
         if (op.reset && await this.clearBlocker(op.reset)) { save({ retryAt: Date.now() + 5000 }); return; }
         if (op.topicFirst === undefined) save({ topicFirst: true });

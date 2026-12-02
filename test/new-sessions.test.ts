@@ -453,18 +453,60 @@ test('an uncertain name write reuses the known native ID and preserves its store
   } finally { f.close(); }
 });
 
-test('Telegram uncertainty holds topic creation and uses existing bind recovery', async () => {
-  const f = setup(false, true); // Operations already created by the previous native-first release.
+for (const status of ['failed', 'uncertain'] as const) {
+  test(`a saved /new with topic status ${status} stays quiet until /bind`, async () => {
+    const f = setup(false, true);
+    try {
+      const call = f.telegram.call.bind(f.telegram); let creates = 0;
+      f.telegram.call = async (method, params) => {
+        if (method === 'createForumTopic') { creates++; throw new TelegramError('Topic unavailable', status === 'failed' ? 400 : 0); }
+        return call(method, params);
+      };
+      const op = await f.open(); await f.choose(0); await f.bridge.workNewSession(); await f.drain();
+      const known = f.state.newSession(op.id)!; assert.equal(known.status, 'topic');
+      assert.equal(f.state.topicOperation(known.threadId!)?.status, status);
+      const recovery = f.telegram.sent().find(item => string(item.text).includes('Choose an action below.'));
+      assert.ok(recovery);
+
+      const read = f.native.nonArchivedThread.bind(f.native);
+      let backgroundReads = 0;
+      f.native.nonArchivedThread = async () => { backgroundReads++; throw new RpcError('Codex disconnected', true); };
+      const delivered = f.telegram.sent().length;
+      f.state.changeNewSession(op.id, 'topic', { retryAt: 0 }); await f.bridge.workNewSession(); await f.drain();
+      assert.equal(f.telegram.sent().length, delivered, 'no native reconnect notice while manual topic recovery is required');
+      assert.equal(backgroundReads, 0);
+      assert.equal(creates, 1); assert.equal(f.native.starts, 1);
+
+      f.native.nonArchivedThread = read;
+      await f.bridge.update(message(500, 555, `/bind ${known.threadId}`));
+      f.state.changeNewSession(op.id, 'topic', { retryAt: 0 }); await f.bridge.workNewSession();
+      assert.equal(f.state.newSession(op.id)!.status, 'ready'); assert.equal(f.state.binding(known.threadId!)!.topicId, 555);
+      assert.equal(f.native.starts, 1);
+    } finally { f.close(); }
+  });
+}
+
+test('a saved /new automatically retries a rate-limited Telegram topic', async t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const f = setup(false, true);
   try {
     const call = f.telegram.call.bind(f.telegram); let creates = 0;
-    f.telegram.call = async (method, params) => { if (method === 'createForumTopic') { creates++; throw new TelegramError('Lost', 0); } return call(method, params); };
+    f.telegram.call = async (method, params) => {
+      if (method === 'createForumTopic' && ++creates === 1) throw new TelegramError('Too many requests', 429, 1);
+      return call(method, params);
+    };
     const op = await f.open(); await f.choose(0); await f.bridge.workNewSession();
-    const known = f.state.newSession(op.id)!; assert.equal(known.status, 'topic');
-    f.state.changeNewSession(op.id, 'topic', { retryAt: 0 }); await f.bridge.workNewSession();
-    assert.equal(creates, 1); assert.equal(f.native.starts, 1);
-    await f.bridge.update(message(500, 555, `/bind ${known.threadId}`));
-    f.state.changeNewSession(op.id, 'topic', { retryAt: 0 }); await f.bridge.workNewSession();
-    assert.equal(f.state.newSession(op.id)!.status, 'ready'); assert.equal(f.state.binding(known.threadId!)!.topicId, 555);
+    const saved = f.state.newSession(op.id)!;
+    assert.equal(f.state.topicOperation(saved.threadId!)?.status, 'retry');
+    await f.bridge.workNewSession();
+    assert.equal(creates, 1);
+
+    t.mock.timers.setTime(Date.now() + 2000);
+    await f.bridge.workNewSession(); await f.drain();
+    assert.equal(creates, 2);
+    assert.equal(f.native.starts, 1);
+    assert.equal(f.state.newSession(op.id)?.status, 'ready');
+    assert.equal(f.state.binding(saved.threadId!)?.topicId, f.telegram.topic);
   } finally { f.close(); }
 });
 
