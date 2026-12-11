@@ -48,9 +48,15 @@ interface Prompt {
 }
 
 export function finalAnswer(turn: Json): string {
-  const messages = array(turn.items).map(object).filter(i => i.type === 'agentMessage');
+  const messages = array(turn.items).map(object).filter(i => i.type === 'agentMessage' && i.delivery !== 'async');
   return messages.filter(i => i.phase === 'final_answer').map(i => string(i.text)).join('\n\n') ||
     string(messages.filter(i => !i.phase).at(-1)?.text);
+}
+
+function isAsyncAnswer(item: Json): boolean {
+  const moderation = object(item.moderation);
+  return item.type === 'agentMessage' && item.delivery === 'async' && array(item.questions).length === 0 &&
+    !!string(item.id) && !!string(item.text).trim() && moderation.moderated !== true && object(moderation.display).mode !== 'hide';
 }
 
 export class Bridge {
@@ -408,7 +414,9 @@ export class Bridge {
           this.state.rememberTask(activityThread, turnId, taskTitle(user ? [item] : array(turn.items)),
             (method === 'turn/started' || user) && finished == null);
         }
-        this.widgets.observe(this.state.turnBinding(this.state.binding(activityThread)!, turnId), method, params);
+        if (!(method.startsWith('item/') && item.type === 'agentMessage' && item.delivery === 'async')) {
+          this.widgets.observe(this.state.turnBinding(this.state.binding(activityThread)!, turnId), method, params);
+        }
       }
     }
     if (!['item/started', 'item/agentMessage/delta', 'item/completed', 'turn/completed'].includes(method)) return;
@@ -420,7 +428,7 @@ export class Bridge {
     const turnId = string(params.turnId);
     if (method === 'item/started') {
       const item = object(params.item);
-      if (item.type === 'agentMessage') this.drafts.begin(binding, turnId, string(item.id), string(item.phase), string(item.text));
+      if (item.type === 'agentMessage' && item.delivery !== 'async') this.drafts.begin(binding, turnId, string(item.id), string(item.phase), string(item.text));
     } else if (method === 'item/agentMessage/delta') {
       this.drafts.append(threadId, turnId, string(params.itemId), string(params.delta));
     } else if (method === 'item/completed') {
@@ -595,12 +603,23 @@ export class Bridge {
 
   async catchUp(binding: Binding): Promise<void> {
     const turns = await this.codex.turns(binding.threadId);
+    const active = turns.find(turn => turn.status === 'inProgress');
+    const observedSince = active && this.state.widgetCard(binding.threadId, string(active.id))?.createdAt;
     this.widgets.recover(binding, turns);
     const saved = this.state.binding(binding.threadId)?.lastTurn;
+    const reply = this.state.reply(binding.threadId);
+    const received = reply?.turnId === active?.id && reply ? this.state.inputReceivedAt(reply.inputId) : undefined;
+    const since = received ?? observedSince;
     const missed: Json[] = [];
     for (const turn of turns) {
       if (turn.id === saved) break;
       if (['completed', 'failed', 'interrupted'].includes(string(turn.status))) missed.push(turn);
+      if (turn === active && since !== undefined) {
+        const replies = array(turn.items).map(object).filter(item => typeof item.completedAtMs === 'number' && item.completedAtMs >= since);
+        if (replies.some(isAsyncAnswer) && await this.stillAllowed(binding, 1000)) {
+          this.enqueueAsyncAnswers(binding, string(turn.id), replies);
+        }
+      }
     }
     for (const turn of missed.reverse()) await this.complete(binding, turn);
   }
@@ -647,6 +666,10 @@ export class Bridge {
     }
     if (method === 'item/completed') {
       const item = object(params.item);
+      if (item.type === 'agentMessage' && item.delivery === 'async') {
+        if (isAsyncAnswer(item) && await this.stillAllowed(binding, 1000)) this.enqueueAsyncAnswers(binding, string(params.turnId), [item]);
+        return;
+      }
       if (item.type === 'agentMessage' && ['commentary', 'partial_answer'].includes(string(item.phase)) && string(item.text).trim()) {
         const reply = this.state.reply(threadId);
         const matchingReply = reply && (!reply.turnId || reply.turnId === params.turnId);
@@ -667,6 +690,25 @@ export class Bridge {
     }
   }
 
+  private enqueueAsyncAnswers(binding: Binding, turnId: string, items: Json[]): boolean {
+    const current = this.state.binding(binding.threadId);
+    if (!turnId || this.closed || !this.attached.has(binding.threadId) || current?.topicId !== binding.topicId || current.cwd !== binding.cwd ||
+        this.state.topicOperation(binding.threadId) || this.config.ignoredThreadIds?.includes(binding.threadId)) return false;
+    const task = this.state.turnBinding(current, turnId);
+    const reply = this.state.reply(binding.threadId);
+    const received = reply?.turnId === turnId ? this.state.inputReceivedAt(reply.inputId) : undefined;
+    let hasAnswer = false;
+    for (const item of items.filter(isAsyncAnswer)) {
+      const key = `attention/async-answer/${binding.threadId}/${turnId}/${string(item.id)}`;
+      this.state.enqueue(key, binding.topicId, string(item.text), null, binding.cwd, binding.threadId, displayName(task));
+      hasAnswer = true;
+      if (reply && received !== undefined && typeof item.completedAtMs === 'number' && item.completedAtMs >= received) {
+        this.state.clearReply(binding.threadId, reply.inputId);
+      }
+    }
+    return hasAnswer;
+  }
+
   private async complete(binding: Binding, turn: Json, recovery?: { baseline: string | null; advance: boolean }): Promise<void> {
     const turnId = string(turn.id);
     if (!turnId) return;
@@ -677,10 +719,12 @@ export class Bridge {
     this.state.rememberTask(binding.threadId, turnId, taskTitle(array(turn.items)));
     binding = this.state.turnBinding(binding, turnId);
     let text = finalAnswer(turn) || this.finals.get(`${binding.threadId}/${turnId}`) || '';
+    let items = array(turn.items).map(object);
     if (!text) {
       const snapshot = (await this.codex.turns(binding.threadId, recovery ? 3000 : undefined)).find(t => t.id === turnId);
       if (snapshot) {
         text = finalAnswer(snapshot);
+        items = [...items, ...array(snapshot.items).map(object)];
         this.state.rememberTask(binding.threadId, turnId, taskTitle(array(snapshot.items)));
         binding = this.state.turnBinding(binding, turnId);
       }
@@ -691,15 +735,17 @@ export class Bridge {
     const header = status === 'completed' ? '✅ Turn finished' : status === 'interrupted' ? '⏹ Turn interrupted' : '❌ Turn failed';
     const error = string(object(turn.error).message);
     const key = `final/${binding.threadId}/${turnId}`; const exists = this.state.deliveryExists(key);
-    const body = `${header}\n\n${text || error || 'See the terminal for details.'}`;
+    const hasAsyncAnswer = !exists && this.enqueueAsyncAnswers(binding, turnId, items);
+    const detail = text || error || (hasAsyncAnswer && status === 'completed' ? '' : 'See the terminal for details.');
+    const body = detail ? `${header}\n\n${detail}` : header;
     let widget = false;
     const progress = this.widgets.widgetTurn(binding.threadId, turnId);
-    if (!exists && progress) {
+    if (!exists && progress && detail) {
       const token = randomBytes(16).toString('hex');
       const result = { ...progress, kind: 'result' as const, snapshot: { ...progress.snapshot, status: status === 'completed' ? 'done' as const : status as 'failed' | 'interrupted',
         finishedAt: progress.snapshot.finishedAt ?? (typeof turn.completedAt === 'number' ? turn.completedAt * 1000 : Date.now()),
-        updatedAt: Date.now(), progressText: (text || error || 'See the terminal for details.').slice(0, 40_000), plan: null, activities: [] } };
-      widget = this.state.enqueueWidgetAnswer(key, binding, body, token, resultParts({ ...result, binding }, text || error || 'See the terminal for details.', token));
+        updatedAt: Date.now(), progressText: detail.slice(0, 40_000), plan: null, activities: [] } };
+      widget = this.state.enqueueWidgetAnswer(key, binding, body, token, resultParts({ ...result, binding }, detail, token));
     }
     if (!widget) this.state.enqueue(key, binding.topicId, body, null, binding.cwd, binding.threadId, displayName(binding));
     if (!exists && recovery?.advance !== false) this.state.baselineIfCurrent(binding.threadId, turnId, previous);
@@ -1084,7 +1130,7 @@ export class Bridge {
       const mode = text.split(/\s+/u)[1];
       if (mode !== undefined && mode !== 'all' && mode !== 'compact') { this.notice(topicId, 'Use /mode all or /mode compact.'); return; }
       if (mode) this.state.setMessageMode(mode);
-      this.screen(topicId, 'Message mode', `Message mode for all sessions: ${this.state.messageMode()}.\n/mode all — every assistant message, without tool/system output\n/mode compact — first reply to Telegram input and final answer\nChanges apply immediately to future messages.`); return;
+      this.screen(topicId, 'Message mode', `Message mode for all sessions: ${this.state.messageMode()}.\n/mode all — every assistant message, without tool/system output\n/mode compact — first reply to Telegram input, separate replies during work, and the final answer\nChanges apply immediately to future messages.`); return;
     }
     if (text === '/questions') {
       let count = 0;

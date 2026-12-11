@@ -7,7 +7,7 @@ import { Bridge } from '../src/bridge.js';
 import { State } from '../src/state.js';
 import { Outbox, TelegramError } from '../src/telegram.js';
 import { RpcError } from '../src/codex.js';
-import { array, object, string } from '../src/types.js';
+import { array, object, string, type Json } from '../src/types.js';
 
 test('automatic discovery picks up a later session in a new project and routes its messages while preserving ignored sessions', async () => {
   const f = await fixture();
@@ -370,6 +370,82 @@ test('commentary is suppressed and final delivery is deduplicated across native 
     assert.equal(f.telegram.sent().length, 1);
     assert.match(string(f.telegram.sent()[0]!.text), /Tests passed/u);
     assert.equal(f.telegram.sent()[0]!.message_thread_id, 101);
+  } finally { f.close(); }
+});
+
+test('a direct asynchronous reply reaches Telegram before the working turn finishes', async () => {
+  const f = await fixture();
+  try {
+    f.codex.sessions[0]!.status = 'active';
+    const turnId = 'running';
+    f.codex.histories.set('thread-a', [{ id: turnId, status: 'inProgress' }]);
+    await f.bridge.update(message(1, 101, 'Why did work stop?'));
+    const answer = { id: 'answer-now', type: 'agentMessage', phase: 'final_answer', delivery: 'async',
+      completedAtMs: Date.now() + 1, text: 'Work has resumed. I am checking the preview.' };
+    const event = { threadId: 'thread-a', turnId, item: answer };
+    await f.bridge.notification('item/completed', event);
+    await f.bridge.notification('item/completed', event);
+    await f.drain();
+    assert.deepEqual(f.telegram.sent().map(messageBody), [answer.text]);
+    assert.equal(f.telegram.sent()[0]!.message_thread_id, 101);
+
+    await f.bridge.notification('turn/completed', { threadId: 'thread-a', turn: { id: turnId, status: 'completed', items: [
+      answer, { id: 'turn-final', type: 'agentMessage', phase: 'final_answer', text: 'The preview tests passed.' },
+    ] } });
+    await f.drain();
+    assert.deepEqual(f.telegram.sent().map(messageBody), [answer.text, '✅ Turn finished\n\nThe preview tests passed.']);
+  } finally { f.close(); }
+});
+
+test('a reconnect recovers the missed answer to the latest Telegram question in Widgets view', async () => {
+  const f = await fixture();
+  try {
+    f.state.setViewMode('widgets');
+    f.codex.sessions[0]!.status = 'active';
+    const turn = { id: 'running', status: 'inProgress', items: [] as Json[] };
+    f.codex.histories.set('thread-a', [turn]);
+    f.bridge.streamEvent('turn/started', { threadId: 'thread-a', turn: { id: turn.id } });
+    const previous = Date.now() - 5000;
+    await f.bridge.update(message(1, 101, 'Is work still going?'));
+    const base = { type: 'agentMessage', phase: 'final_answer', delivery: 'async' };
+    const answer = { ...base, id: 'answer', text: 'Yes, I am testing the form.', completedAtMs: Date.now() + 1 };
+    turn.items.push(
+      { ...base, id: 'old', text: 'An older reply from before the question.', completedAtMs: previous },
+      { ...base, id: 'form', text: 'A separate input form.', questions: [{ title: 'Choose', options: ['A'] }], completedAtMs: Date.now() + 1 },
+      { ...base, id: 'held-by-native', text: 'A hidden answer.', moderation: { moderated: true }, completedAtMs: Date.now() + 1 },
+      answer,
+    );
+    const reconnect = new Bridge(f.bridge.config, f.state, f.codex, f.telegram);
+    await reconnect.discover();
+    await reconnect.notification('item/completed', { threadId: 'thread-a', turnId: turn.id, item: answer });
+    await f.drain();
+    assert.deepEqual(f.telegram.sent().map(messageBody), [answer.text]);
+    assert.equal(f.telegram.sent()[0]!.message_thread_id, 101);
+    assert.equal(f.state.viewMode(), 'widgets');
+    reconnect.close();
+  } finally { f.close(); }
+});
+
+test('a reconnect recovers a separate answer even after commentary used the pending reply', async () => {
+  const f = await fixture();
+  try {
+    f.codex.sessions[0]!.status = 'active';
+    const turn = { id: 'running', status: 'inProgress', items: [] as Json[] };
+    f.codex.histories.set('thread-a', [turn]);
+    f.bridge.streamEvent('turn/started', { threadId: 'thread-a', turn: { id: turn.id } });
+    await f.bridge.update(message(1, 101, 'Why did work stop?'));
+    await f.bridge.notification('item/completed', { threadId: 'thread-a', turnId: turn.id,
+      item: { id: 'commentary', type: 'agentMessage', phase: 'commentary', text: 'I am checking.' } });
+    await f.drain();
+    const answer = { id: 'answer', type: 'agentMessage', phase: 'final_answer', delivery: 'async',
+      completedAtMs: Date.now() + 1, text: 'Codex restarted. The work has resumed.' };
+    turn.items.push(answer);
+    f.bridge.close();
+    const reconnect = new Bridge(f.bridge.config, f.state, f.codex, f.telegram);
+    await reconnect.discover();
+    await f.drain();
+    assert.deepEqual(f.telegram.sent().map(messageBody), ['I am checking.', answer.text]);
+    reconnect.close();
   } finally { f.close(); }
 });
 

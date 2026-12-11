@@ -277,7 +277,7 @@ export class Outbox {
       // Approval cards fence literal commands/diffs and escape justification text before rendering.
       const project = delivery.projectCwd ?? binding?.cwd;
       const approval = delivery.key.startsWith('prompt/approval/');
-      const response = /^(?:final|reply|assistant|attention\/widget-answer|attention\/widget-step)\//u.test(delivery.key);
+      const response = /^(?:final|reply|assistant|attention\/(?:async-answer|widget-answer|widget-step))\//u.test(delivery.key);
       const review = !delivery.richPlan && approval ? approvalParts(delivery.text, delivery.key.split('/').at(-1)!, project, delivery.sessionName, delivery.projectLabel) ??
         formatMessages(delivery.text, true, 3500 - projectHeader(project, delivery.sessionName, delivery.projectLabel).length - 2)
           .map(part => withProjectHeader(part, project, delivery.sessionName, delivery.projectLabel)) : undefined;

@@ -602,6 +602,10 @@ export class State {
     return Number(result.changes) > 0;
   }
   finish(id: number, status: 'done' | 'uncertain' | 'rejected'): void { this.db.prepare('UPDATE incoming SET status=? WHERE id=?').run(status, id); }
+  inputReceivedAt(id: number): number | undefined {
+    const at = this.db.prepare('SELECT at FROM incoming WHERE id=?').get(id)?.at;
+    return typeof at === 'number' ? at : undefined;
+  }
   advance(id: number): void {
     this.db.prepare("INSERT INTO settings VALUES('offset',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(value AS INTEGER)<CAST(excluded.value AS INTEGER)").run(String(id + 1));
   }
