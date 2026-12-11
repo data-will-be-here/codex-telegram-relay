@@ -28,22 +28,28 @@ function clickAt(id: number, data: string, messageId: number): Json {
   return update;
 }
 
+function stagedReviewItems(): Json[] {
+  return [{
+    type: 'mcpToolCall', server: 'railway', tool: 'get-staged-changes', status: 'completed', readOnlyHint: true,
+    arguments: { projectId: 'proj-test', environmentId: 'env-test' },
+    result: { structuredContent: {
+      project: { id: 'proj-test', name: 'Relay test project' },
+      environment: { id: 'env-test', name: 'Staging' },
+      resources: [{ action: 'update', kind: 'service', name: 'Web',
+        changes: [{ displayName: 'Replicas', from: '1', to: '2' }] }],
+      destructive: false, managedDatabaseEdits: [], sharedVariables: [],
+      staged: { status: 'STAGED' },
+    } },
+  }, {
+    type: 'mcpToolCall', server: 'railway', tool: 'describe-environment', status: 'completed', readOnlyHint: true,
+  }];
+}
+
 test('Railway deployment review answers the live MCP approval and ordinary messages resume in the same topic', async () => {
   const f = await fixture();
   try {
     f.codex.sessions[0]!.status = 'active';
-    f.codex.histories.set('thread-a', [{ id: 'turn-a', status: 'inProgress', items: [{
-      type: 'mcpToolCall', server: 'railway', tool: 'get-staged-changes', status: 'completed',
-      arguments: { projectId: 'proj-test', environmentId: 'env-test' },
-      result: { structuredContent: {
-        project: { id: 'proj-test', name: 'Relay test project' },
-        environment: { id: 'env-test', name: 'Staging' },
-        resources: [{ action: 'update', kind: 'service', name: 'Web',
-          changes: [{ displayName: 'Replicas', from: '1', to: '2' }] }],
-        destructive: false, managedDatabaseEdits: [], sharedVariables: [],
-        staged: { status: 'STAGED' },
-      } },
-    }] }]);
+    f.codex.histories.set('thread-a', [{ id: 'turn-a', status: 'inProgress', items: stagedReviewItems() }]);
     f.codex.pending.add(request.id);
     await f.bridge.request(request); await f.bridge.request(request); await f.drain();
     assert.equal(f.telegram.sent().length, 1);
@@ -73,6 +79,40 @@ test('Railway deployment review answers the live MCP approval and ordinary messa
     await f.bridge.update(message(8, 101, 'Continue with the outcome'));
     assert.equal(f.codex.writes.at(-1)?.method, 'steer');
     assert.equal(f.telegram.calls.filter(call => call.method === 'setMessageReaction').length, 1);
+  } finally { f.close(); }
+});
+
+test('Railway itself can ask to deploy staged changes with an empty form and no Codex approval metadata', async () => {
+  const f = await fixture();
+  try {
+    f.codex.sessions[0]!.status = 'active';
+    f.codex.histories.set('thread-a', [{ id: 'turn-a', status: 'inProgress', items: stagedReviewItems() }]);
+    const form = { ...request, params: { ...request.params, _meta: null,
+      message: 'Deploy the staged changes to Relay test project / Staging? Changes web.' } };
+    f.codex.pending.add(form.id);
+    await f.bridge.request(form); await f.drain();
+    const card = f.telegram.sent()[0]!;
+    assert.match(messageBody(card), /Deploy the staged changes to Relay test project \/ Staging\?/);
+    assert.match(messageBody(card), /Web.*Replicas/s);
+    await f.bridge.update(click(1, button(card, 'Allow once')));
+    assert.deepEqual(f.codex.writes, [{ method: 'respond', params: { id: 21, result: { action: 'accept', content: {} } } }]);
+  } finally { f.close(); }
+});
+
+test('a Railway server form cannot approve a deployment based on a snapshot for a different environment', async () => {
+  const f = await fixture();
+  try {
+    f.codex.sessions[0]!.status = 'active';
+    f.codex.histories.set('thread-a', [{ id: 'turn-a', status: 'inProgress', items: stagedReviewItems() }]);
+    f.codex.pending.add(request.id);
+    await f.bridge.request({ ...request, params: { ...request.params, _meta: null,
+      message: 'Deploy the staged changes to Relay test project / Production?' } });
+    await f.drain();
+    const card = f.telegram.sent()[0]!;
+    assert.match(messageBody(card), /matching review of staged changes is unavailable/);
+    assert.doesNotMatch(JSON.stringify(card.reply_markup), /Allow once/);
+    await f.bridge.update(click(1, button(card, 'Decline')));
+    assert.deepEqual(f.codex.writes, [{ method: 'respond', params: { id: 21, result: { action: 'decline', content: null } } }]);
   } finally { f.close(); }
 });
 

@@ -22,22 +22,41 @@ function toolName(value: unknown): string {
   return string(value).split(/\.|__/u).at(-1)?.replaceAll('_', '-') ?? '';
 }
 
-function railwayTarget(params: Json): { server: string; environment: string; beforeMerge: boolean } | undefined {
+type RailwayTarget = { server: string } & (
+  { environmentId: string; beforeMerge: boolean } |
+  { projectName: string; environmentName: string }
+);
+
+function railwayTarget(params: Json): RailwayTarget | undefined {
   const meta = object(params._meta);
   const server = string(params.serverName);
-  if (toolName(meta.tool_name) !== 'accept-deploy' || !/railway/iu.test(server + '/' + string(meta.connector_name) + '/' + string(meta.connector_id))) return;
-  const args = object(meta.tool_params);
-  return { server, environment: label(args.environmentId ?? args.environment_id),
-    beforeMerge: (args.applyBeforeMerge ?? args.apply_before_merge) === true };
+  if (meta.codex_approval_kind === 'mcp_tool_call' && toolName(meta.tool_name) === 'accept-deploy' &&
+      /railway/iu.test(server + '/' + string(meta.connector_name) + '/' + string(meta.connector_id))) {
+    const args = object(meta.tool_params);
+    return { server, environmentId: label(args.environmentId ?? args.environment_id),
+      beforeMerge: (args.applyBeforeMerge ?? args.apply_before_merge) === true };
+  }
+  // Railway can ask for confirmation itself, without Codex's tool approval metadata.
+  if (server !== 'railway' || Object.keys(meta).length) return;
+  const prompt = /^Deploy the staged changes to (.{1,160}?) \/ (.{1,160}?)\?(?:\s|$)/u.exec(string(params.message));
+  const projectName = label(prompt?.[1]);
+  const environmentName = label(prompt?.[2]);
+  if (projectName && environmentName) return { server, projectName, environmentName };
+}
+
+function emptyForm(params: Json): boolean {
+  const schema = object(params.requestedSchema);
+  return params.mode === 'form' && schema.type === 'object' &&
+    record(schema.properties) && Object.keys(schema.properties).length === 0 &&
+    Object.keys(schema).every(key => ['type', 'properties', 'required', '$schema', 'additionalProperties'].includes(key)) &&
+    (schema.required === undefined || Array.isArray(schema.required) && schema.required.length === 0);
 }
 
 export function needsRailwayReview(params: Json): boolean {
-  return params.mode === 'form' && object(params._meta).codex_approval_kind === 'mcp_tool_call' && !!railwayTarget(params)?.environment;
+  return emptyForm(params) && !!railwayTarget(params);
 }
 
-function stagedReview(params: Json, items: Json[]): string | undefined {
-  const target = railwayTarget(params);
-  if (!target?.environment) return;
+function stagedReview(target: RailwayTarget, items: Json[]): string | undefined {
   // Use only the latest Railway operation in this turn, so a later mutation invalidates the snapshot.
   const last = items.findLast(item => item.type === 'mcpToolCall' && item.server === target.server &&
     (toolName(item.tool) === 'get-staged-changes' || item.readOnlyHint !== true &&
@@ -53,9 +72,15 @@ function stagedReview(params: Json, items: Json[]): string | undefined {
   }
   const environment = object(preview.environment);
   const name = label(environment.name);
-  const project = label(object(preview.project).name);
+  const project = object(preview.project);
+  const projectName = label(project.name);
+  const environmentId = label(environment.id);
+  const args = object(last.arguments);
+  const matches = 'environmentId' in target ? environmentId === target.environmentId :
+    name === target.environmentName && projectName === target.projectName &&
+    environment.id === args.environmentId && typeof project.id === 'string' && project.id === args.projectId;
   const staged = object(preview.staged);
-  if (environment.id !== target.environment || !name || !project || preview.destructive !== false ||
+  if (!matches || !environmentId || !name || !projectName || preview.destructive !== false ||
       staged.status !== 'STAGED' || !Array.isArray(preview.resources) || !Array.isArray(preview.sharedVariables) ||
       !Array.isArray(preview.managedDatabaseEdits) || preview.managedDatabaseEdits.length > 0) return;
   const changes: string[] = [];
@@ -75,29 +100,25 @@ function stagedReview(params: Json, items: Json[]): string | undefined {
   if (variables.length) changes.push('• Shared variables — ' + variables.join(', '));
   if (preview.privateNetworkDisabled) changes.push('• Update private networking');
   if (!changes.length) return;
-  const review = [`Project: ${project}`, `Environment: ${name} (${target.environment})`,
-    ...(target.beforeMerge ? ['Deploy before merging the pull request.'] : []),
+  const review = [`Deploy the staged changes to ${projectName} / ${name}?`, `Environment: ${name} (${environmentId})`,
+    ...('beforeMerge' in target && target.beforeMerge ? ['Deploy before merging the pull request.'] : []),
     'Deploy all staged changes in this environment. Reviewed snapshot from this turn:', ...changes].join('\n');
   return review.length <= 2100 ? review : undefined;
 }
 
 export function mcpReview(params: Json, items: Json[]): McpReview {
   const meta = object(params._meta);
-  const schema = object(params.requestedSchema);
+  const target = railwayTarget(params);
   const title = MCP_APPROVAL_TITLE;
-  if (params.mode !== 'form' || meta.codex_approval_kind !== 'mcp_tool_call' || schema.type !== 'object' ||
-      !record(schema.properties) || Object.keys(schema.properties).length !== 0 ||
-      Object.keys(schema).some(key => !['type', 'properties', 'required', '$schema', 'additionalProperties'].includes(key)) ||
-      schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.length !== 0)) {
+  if (!emptyForm(params) || !target && meta.codex_approval_kind !== 'mcp_tool_call') {
     const reason = params.mode === 'url' ? 'This request needs a browser flow in Codex.' :
       params.mode === 'openai/userVerification' ? 'This request needs native identity verification.' :
       'This MCP form needs input that Telegram cannot collect.';
     return { text: `${title}\n\n${reason}\nUse /stop in this topic to interrupt the waiting turn.`, supported: false, allow: false };
   }
   const server = label(params.serverName);
-  const tool = label(meta.tool_name);
-  const target = railwayTarget(params);
-  const review = target ? stagedReview(params, items) : undefined;
+  const tool = label(meta.tool_name) || (target ? 'accept-deploy' : '');
+  const review = target ? stagedReview(target, items) : undefined;
   // Tool arguments can contain secrets. Only the reviewed Railway fields are copied to Telegram.
   const allow = !!server && !!tool && (target ? !!review :
     (meta.tool_params === undefined || record(meta.tool_params) && Object.keys(meta.tool_params).length === 0) &&
