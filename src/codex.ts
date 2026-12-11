@@ -395,6 +395,10 @@ export class CodexClient extends EventEmitter implements Codex {
       throw error;
     }
   }
+  async recentTurnItems(threadId: string, turnId: string): Promise<Json[]> {
+    const result = object(await this.call('thread/items/list', { threadId, turnId, limit: 32, sortDirection: 'desc' }, 2500));
+    return array(result.data).map(object).filter(entry => entry.turnId === turnId).map(entry => object(entry.item)).reverse();
+  }
   start(threadId: string, text: string | UserInput[]): Promise<unknown> {
     return this.call('turn/start', { threadId, input: typeof text === 'string' ? [{ type: 'text', text }] : text });
   }

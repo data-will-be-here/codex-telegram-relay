@@ -71,6 +71,7 @@ export interface Codex {
   attach(threadId: string): Promise<Json>;
   read(threadId: string, timeoutMs?: number): Promise<Json>;
   turns(threadId: string, timeoutMs?: number): Promise<Json[]>;
+  recentTurnItems?(threadId: string, turnId: string): Promise<Json[]>;
   start(threadId: string, text: string | UserInput[]): Promise<unknown>;
   steer(threadId: string, turnId: string, text: string | UserInput[]): Promise<unknown>;
   respond(id: string | number, result: Json): Promise<void>;

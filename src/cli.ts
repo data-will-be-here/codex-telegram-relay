@@ -278,6 +278,7 @@ async function start(args: string[]): Promise<void> {
           if (['item/completed', 'turn/completed', 'serverRequest/resolved', 'thread/name/updated', 'thread/started', 'thread/unarchived'].includes(method) || (method === 'item/started' && object(params.item).type === 'fileChange')) schedule(() => bridge.notification(method, params));
         });
         codex.on('request', request => schedule(() => bridge.request(request)));
+        await bridge.expireMcpApprovalCards();
         await bridge.discover();
         liveBridge = bridge;
         console.log(`Relay connected. Discovery: ${config.sessionScope === 'all' ? 'automatic, all interactive sessions' : 'selected projects'}. Keep this process running. Ctrl+C stops the relay, not your Codex daemon.`);
@@ -315,7 +316,12 @@ async function start(args: string[]): Promise<void> {
         if (error instanceof TelegramError && error.status === 409) throw new Error('Another process consumes this bot. Stop it before restarting the relay.');
         if (error instanceof TelegramError && error.status >= 400 && error.status < 500 && error.status !== 429) throw error;
         console.error(string(object(error).message) || 'Relay connection failed.');
-      } finally { liveBridge?.close(); liveBridge = undefined; drafts.clear(); attemptClient?.close(); await discovery; await pendingEvents; }
+      } finally {
+        const closedBridge = liveBridge;
+        closedBridge?.close(); liveBridge = undefined; drafts.clear(); attemptClient?.close();
+        await discovery; await pendingEvents;
+        await closedBridge?.expireMcpApprovalCards();
+      }
       if (!stopping) { console.log('Reconnecting in 3 seconds. Ambiguous native writes will not be replayed.'); await delay(3000); }
     }
   } finally {

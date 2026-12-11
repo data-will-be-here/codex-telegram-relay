@@ -24,10 +24,13 @@ import { formatLimits } from './limits.js';
 import { limitMeters } from './limits.js';
 import { Screens } from './screens.js';
 import { taskTitle } from './tasks.js';
-import { array, integer, object, string, displayName, type AgentOrigin, type Binding, type Codex, type Json, type Keyboard, type RpcRequest, type Telegram, type UserInput } from './types.js';
+import { MCP_APPROVAL_TITLE, MCP_ELICITATION, mcpReview, needsRailwayReview, type McpReview } from './mcp-approval.js';
+import { array, integer, object, string, displayName, type AgentOrigin, type Binding, type Codex, type Json, type RpcRequest, type Telegram, type UserInput } from './types.js';
 
 interface Prompt {
   widgets?: boolean;
+  mcp?: McpReview;
+  submittingMcp?: boolean;
   approval?: ApprovalCard;
   approvalMarkup?: Json;
   refreshAfter?: number;
@@ -113,6 +116,12 @@ export class Bridge {
   workNewSession(): Promise<void> { return this.newSessions.tick(); }
   workPermissionRestart(): Promise<void> { return this.agentRestart.tick(); }
   close(): void { this.closed = true; this.widgets.close(); this.newSessions.close(); this.agentRestart.close(); }
+  async expireMcpApprovalCards(): Promise<void> {
+    // A numeric app-server request ID can be reused after reconnect. A replay gets a new card.
+    const retired = this.state.retireMcpApprovalCards();
+    await Promise.all(retired.map(card => this.editMcpCard(card.key, card.topicId, card.text,
+      'Connection ended. Only a new request from Codex can be answered.')));
+  }
 
   private async permissionAgents(binding: Binding): Promise<PermissionAgent[]> {
     if (!this.codex.loaded) return [];
@@ -616,7 +625,8 @@ export class Bridge {
     if (method === 'serverRequest/resolved') {
       if (typeof params.requestId === 'string' || typeof params.requestId === 'number') this.state.resolveApproval(threadId, params.requestId);
       for (const prompt of [...this.prompts.values()]) {
-        if ((string(prompt.request.params.threadId) || prompt.binding.threadId) === threadId && prompt.request.id === params.requestId) await this.clearPrompt(prompt);
+        if (!prompt.submittingMcp && (string(prompt.request.params.threadId) || prompt.binding.threadId) === threadId &&
+            prompt.request.id === params.requestId) await this.clearPrompt(prompt);
       }
       return;
     }
@@ -709,7 +719,7 @@ export class Bridge {
       if (approvalIdentity(existing.request) === approvalIdentity(request)) return;
       await this.clearPrompt(existing);
     }
-    if (agent && !request.method.endsWith('/requestApproval')) {
+    if (agent && request.method !== MCP_ELICITATION && !request.method.endsWith('/requestApproval')) {
       this.attention(binding, request, `A subagent needs input in Codex. Check agent ${agent.threadId} in the terminal.`); return;
     }
     const activeCard = this.state.widgetCard(binding.threadId, string(request.params.turnId)) ??
@@ -718,6 +728,30 @@ export class Bridge {
       widgets: (activeCard?.view ?? this.state.viewMode()) === 'widgets',
       token: randomBytes(16).toString('hex'), request, binding, options: new Map(), questions: [], answers: Object.create(null) as Record<string, { answers: string[] }>, index: 0, freeText: false,
     };
+    if (request.method === MCP_ELICITATION) {
+      const threadId = string(request.params.threadId);
+      const turnId = string(request.params.turnId);
+      let items: Json[] = [];
+      if (turnId && needsRailwayReview(request.params)) {
+        try {
+          items = await (this.codex.recentTurnItems?.(threadId, turnId) ??
+            this.codex.turns(threadId, 2500).then(turns => array(turns.find(turn => turn.id === turnId)?.items).map(object)));
+        } catch { /* The deployment card stays read-only when the preview cannot be verified. */ }
+      }
+      const current = this.state.binding(binding.threadId);
+      if (this.closed || !this.codex.hasRequest(request.id) || current?.topicId !== binding.topicId || current.cwd !== binding.cwd) return;
+      prompt.mcp = mcpReview(request.params, items);
+      if (prompt.mcp.supported) {
+        if (prompt.mcp.allow) prompt.options.set('a', { action: 'accept', content: {} });
+        prompt.options.set('d', { action: 'decline', content: null });
+        prompt.options.set('c', { action: 'cancel', content: null });
+      }
+      const card = prompt.mcp.text + (agent ? `\n\nAgent: ${agent.threadId}` : '');
+      prompt.mcp.text = card;
+      await this.registerApproval(prompt, card, key => this.screens.enqueue(key, binding.topicId, card, this.approvalKeyboard(prompt),
+        { kind: 'approval', title: MCP_APPROVAL_TITLE, widgets: false }));
+      return;
+    }
     if (request.method === 'item/tool/requestUserInput') {
       prompt.questions = array(request.params.questions).map(object);
       if (prompt.questions.length === 0 || prompt.questions.length > 10 ||
@@ -754,22 +788,38 @@ export class Bridge {
       if (advertised && decisions.includes('cancel')) prompt.options.set('c', { decision: 'cancel' });
     }
     if (!prompt.options.size) { this.attention(binding, request, 'Approval choices are unsupported. Use the terminal.'); return; }
-    const keyboard: Keyboard = { inline_keyboard: [[...prompt.options.keys()].map(code => ({ text: code === 'a' ? 'Allow once' : code === 'c' ? 'Cancel turn' : 'Decline', callback_data: `r:${prompt.token}:${code}` }))] };
-    const identity = approvalIdentity(request);
-    prompt.approval = this.state.approvalCard(approvalCardIdentity(identity, binding, card), identity, string(request.params.threadId), string(request.params.turnId), request.id, prompt.token);
+    const overview = approvalOverview(request.method, detailsParams, binding.cwd, agent);
+    await this.registerApproval(prompt, card, key => this.screens.enqueue(key, binding.topicId,
+      overview ?? approvalDisplayMessage(request.method, detailsParams, agent), this.approvalKeyboard(prompt),
+      { kind: 'approval', title: overview?.split('\n')[0] ?? (request.method === 'item/commandExecution/requestApproval' ? 'Command approval' : 'Approval review'),
+        markdown: true, fullText: overview ? approvalDetailsMessage(request.method, detailsParams, agent) : card, details: !!overview || prompt.widgets === true, widgets: prompt.widgets }));
+  }
+
+  private approvalKeyboard(prompt: Prompt, token = prompt.token): Json {
+    const rows = [...prompt.options.keys()].map(code => ({
+      text: code === 'a' ? 'Allow once' : code === 'c' ? prompt.mcp ? 'Cancel request' : 'Cancel turn' : 'Decline',
+      callback_data: `r:${token}:${code}`,
+    }));
+    return { inline_keyboard: rows.length ? [rows] : [] };
+  }
+
+  private async registerApproval(prompt: Prompt, card: string, enqueue: (key: string) => void): Promise<void> {
+    const { request, binding } = prompt;
+    const identity = (prompt.mcp ? 'mcp/' : '') + approvalIdentity(request);
+    const cardIdentity = approvalCardIdentity(prompt.mcp ? `${identity}/${this.generation}` : identity, binding, card);
+    prompt.approval = this.state.approvalCard(cardIdentity, identity, string(request.params.threadId), string(request.params.turnId), request.id, prompt.token);
     if (prompt.approval.status !== 'pending') {
-      if (prompt.approval.status === 'consumed') this.attention(binding, request, 'A decision was already submitted for this approval. Check its outcome in Codex; it will not be submitted again.');
+      if (prompt.mcp) this.attention(binding, request, 'A previous decision was recorded for this MCP request. Check the tool result or use /stop if the turn is still waiting.');
+      else if (prompt.approval.status === 'consumed') this.attention(binding, request, 'A decision was already submitted for this approval. Check its outcome in Codex; it will not be submitted again.');
+      if (prompt.mcp) this.prompts.set(prompt.token, prompt);
       return;
     }
     this.prompts.set(prompt.token, prompt);
     const key = this.promptKey(prompt);
-    const markup = keyboard as unknown as Json;
+    const markup = this.approvalKeyboard(prompt);
     prompt.approvalMarkup = markup;
     const receipt = this.state.approvalReceipt(key);
-    const overview = approvalOverview(request.method, detailsParams, binding.cwd, agent);
-    if (!receipt) this.screens.enqueue(key, binding.topicId, overview ?? approvalDisplayMessage(request.method, detailsParams, agent), markup,
-      { kind: 'approval', title: overview?.split('\n')[0] ?? (request.method === 'item/commandExecution/requestApproval' ? 'Command approval' : 'Approval review'),
-        markdown: true, fullText: overview ? approvalDetailsMessage(request.method, detailsParams, agent) : card, details: !!overview || prompt.widgets === true, widgets: prompt.widgets });
+    if (!receipt) enqueue(key);
     prompt.approvalMarkup = this.screens.markup(key, markup)!;
     if (receipt?.status === 'pending' || receipt?.status === 'held') this.state.approvalMarkup(key, prompt.approvalMarkup, prompt.token);
     else if (receipt) await this.refreshApproval(prompt);
@@ -943,7 +993,7 @@ export class Bridge {
     if (!text) return;
     if (/^\/approvals(?:\s|$)/u.test(text)) {
       if (text !== '/approvals' || topicId === null) { this.notice(topicId, 'Send /approvals without arguments inside a session topic.'); return; }
-      const pending = [...this.prompts.values()].filter(p => p.approval && p.binding.topicId === topicId && this.pending(p));
+      const pending = [...this.prompts.values()].filter(p => p.approval && p.options.size && p.binding.topicId === topicId && this.pending(p));
       if (!pending.length) this.notice(topicId, 'No live approvals are available in this topic. A decision already submitted will not be submitted again.');
       for (const prompt of pending) await this.recoverApproval(prompt);
       return;
@@ -1078,8 +1128,7 @@ export class Bridge {
     if (text.startsWith('/')) { this.notice(topicId, 'Unknown command. Use /help; /model changes this session’s model settings.'); return; }
     const prompt = text;
     if (!prompt || prompt.length > 16_000) { this.notice(topicId, 'Send a text instruction of at most 16000 characters.'); return; }
-    await this.sendInput(binding, inputId, prompt);
-    return true;
+    return this.sendInput(binding, inputId, prompt);
   }
 
   private async answerCallback(callback: Json, message: Json, topicId: number | null): Promise<void> {
@@ -1167,6 +1216,7 @@ export class Bridge {
     const focused = pending.filter(p => p.freeText);
     const question = focused.length === 1 ? focused[0] : pending.length === 1 ? pending[0] : undefined;
     if (pending.length && !question) throw new AttachmentError('Several questions are pending. Choose “Type an answer” on the intended question before attaching a file. No attachment was downloaded.');
+    if (!question && this.mcpBlocksInput(binding)) return false;
     let inputs: UserInput[];
     try { inputs = await new Attachments(this.state.home, this.telegram).prepare(message); }
     catch (error) {
@@ -1178,15 +1228,15 @@ export class Bridge {
       const text = [caption, ...inputs.map(i => i.type === 'text' ? i.text : `Image file available for inspection: ${JSON.stringify(i.path)}`)].filter(Boolean).join('\n\n');
       return this.answer(question, text, inputId, inputs.filter(i => i.type === 'localImage'));
     }
-    await this.sendInput(binding, inputId, [{ type: 'text', text: caption || 'Please inspect the attached file.' }, ...inputs]);
-    return true;
+    return this.sendInput(binding, inputId, [{ type: 'text', text: caption || 'Please inspect the attached file.' }, ...inputs]);
   }
 
-  private async callback(callback: Json, _message: Json, topicId: number | null, inputId: number): Promise<void> {
+  private async callback(callback: Json, message: Json, topicId: number | null, inputId: number): Promise<void> {
     const data = string(callback.data);
     const match = /^r:([a-f0-9]{32}):([a-z0-9]+)$/u.exec(data);
     const prompt = match ? this.prompts.get(match[1]!) : undefined;
-    if (!prompt || prompt.binding.topicId !== topicId || !this.attached.has(prompt.binding.threadId) || !this.pending(prompt)) {
+    if (!prompt || prompt.binding.topicId !== topicId || !this.attached.has(prompt.binding.threadId) || !this.pending(prompt) ||
+        prompt.mcp && (!integer(message.message_id) || integer(message.message_id) !== this.state.promptMessage(this.promptKey(prompt)))) {
       await this.telegram.call('answerCallbackQuery', { callback_query_id: callback.id, text: 'This request is closed or belongs to another topic.' }); return;
     }
     if (!await this.asyncStillPending(prompt)) { await this.clearPrompt(prompt); await this.telegram.call('answerCallbackQuery', { callback_query_id: callback.id, text: 'This question is closed or cannot currently be verified. Check Codex.' }); return; }
@@ -1207,6 +1257,19 @@ export class Bridge {
     if (!result) return;
     // Consume before writing the response; a duplicated click cannot repeat a decision.
     if (prompt.approval && !this.state.consumeApproval(prompt.approval.identity)) { await this.clearPrompt(prompt); return; }
+    if (prompt.mcp) {
+      prompt.submittingMcp = true;
+      let outcome = 'Response unconfirmed. Check the tool result before retrying.';
+      try {
+        const respond = () => this.codex.respond(prompt.request.id, result);
+        if (prompt.request.params.threadId === prompt.binding.threadId) {
+          await this.awaitAssistant(prompt.binding.threadId, inputId, string(prompt.request.params.turnId) || null, respond);
+        } else await respond();
+        outcome = code === 'a' ? 'Approved once. Response sent to Codex.' :
+          code === 'd' ? 'Declined. Response sent to Codex.' : 'Request cancelled. Response sent to Codex.';
+      } finally { await this.clearPrompt(prompt, outcome); }
+      return;
+    }
     await this.clearPrompt(prompt);
     if (string(prompt.request.params.threadId) !== prompt.binding.threadId) await this.codex.respond(prompt.request.id, result);
     else await this.awaitAssistant(prompt.binding.threadId, inputId, string(prompt.request.params.turnId) || null,
@@ -1248,7 +1311,10 @@ export class Bridge {
         if (!this.state.beginAsyncAnswer(prompt.binding.threadId, prompt.asyncCallId)) return false;
         const text = prompt.questions.map(q => `Question: ${string(q.question)}\nAnswer: ${prompt.answers[string(q.id)]!.answers.join(', ')}`).join('\n\n');
         try {
-          await this.sendInput(prompt.binding, inputId, images.length ? [{ type: 'text', text }, ...images] : text);
+          if (!await this.sendInput(prompt.binding, inputId, images.length ? [{ type: 'text', text }, ...images] : text)) {
+            this.state.finishAsyncAnswer(prompt.binding.threadId, prompt.asyncCallId, 'rejected');
+            return false;
+          }
           this.state.finishAsyncAnswer(prompt.binding.threadId, prompt.asyncCallId, 'accepted');
           if (saved) this.state.clearQuestionAnswers(saved.key);
           await this.clearPrompt(prompt);
@@ -1335,12 +1401,25 @@ export class Bridge {
     // Never replay a completed/uncertain native write automatically; require a fresh last answer.
     prompt.index = missing >= 0 ? missing : prompt.questions.length - 1;
   }
+  private mcpBlocksInput(binding: Binding): boolean {
+    const pending = [...this.prompts.values()].filter(prompt => prompt.mcp && prompt.binding.threadId === binding.threadId &&
+      prompt.binding.topicId === binding.topicId && this.codex.hasRequest(prompt.request.id));
+    if (!pending.length) return false;
+    const actionable = pending.find(prompt => prompt.options.size && this.pending(prompt));
+    const prompt = actionable ?? pending[0]!;
+    const advice = actionable ? 'Choose a decision on its card or use /stop.' : 'See the request above or use /stop.';
+    this.state.enqueue(`attention/mcp-wait/${prompt.approval!.identity}`, binding.topicId,
+      `Codex is waiting on an MCP request. Your message was not forwarded. ${advice}`);
+    return true;
+  }
+
   private async sendInput(binding: Binding, inputId: number, prompt: string | UserInput[], requireIdle = false,
-    expected?: { signature: string; anchorTurnId: string | null }): Promise<void> {
+    expected?: { signature: string; anchorTurnId: string | null }): Promise<boolean> {
     const current = (): boolean => !this.closed && !this.closingSessions.has(binding.threadId) && !this.state.archivedSession(binding.threadId) && !this.state.resettingTopic(binding.topicId) &&
       this.state.binding(binding.threadId)?.topicId === binding.topicId && this.state.binding(binding.threadId)?.cwd === binding.cwd &&
       !this.config.ignoredThreadIds?.includes(binding.threadId);
     if (!current()) throw new RpcError('This topic is switching conversations. Wait for completion; no instruction was sent.', false);
+    if (!requireIdle && this.mcpBlocksInput(binding)) return false;
     const thread = await this.codex.read(binding.threadId);
     if (!this.allowed(string(thread.cwd), binding.threadId)) throw new RpcError('Native session moved outside configured roots.', false);
     if (!current() || thread.cwd !== binding.cwd) throw new RpcError('Native session or topic changed. No instruction was sent.', false);
@@ -1350,9 +1429,10 @@ export class Bridge {
       const turn = (await this.codex.turns(binding.threadId)).find(t => t.status === 'inProgress');
       if (!current()) throw new RpcError('The topic changed. No instruction was sent.', false);
       if (!string(turn?.id)) throw new RpcError('The active turn could not be identified safely. Check Codex before retrying.', false);
+      if (this.mcpBlocksInput(binding)) return false;
       await this.awaitAssistant(binding.threadId, inputId, string(turn?.id), () => this.codex.steer(binding.threadId, string(turn?.id), prompt),
         taskTitle(array(turn?.items)) ?? taskTitle([{ type: 'userMessage', content: typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt }]));
-      return;
+      return true;
     }
     if (status === 'systemError' && !requireIdle) {
       // Codex can retain the previous turn's failure status until the next user turn.
@@ -1377,9 +1457,11 @@ export class Bridge {
         throw new RpcError('The root turn or permissions changed before dispatch. No replacement instruction was sent.', false);
       }
     }
+    if (!requireIdle && this.mcpBlocksInput(binding)) return false;
     await this.awaitAssistant(binding.threadId, inputId, null, () => this.codex.start(binding.threadId, prompt),
       requireIdle ? binding.taskName || binding.sessionName || 'Agent handoff' :
         taskTitle([{ type: 'userMessage', content: typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt }]));
+    return true;
   }
   private async awaitAssistant(threadId: string, inputId: number, turnId: string | null, write: () => Promise<unknown>, task?: string): Promise<void> {
     const binding = this.state.binding(threadId);
@@ -1398,11 +1480,16 @@ export class Bridge {
     } catch (error) { this.state.clearReply(threadId, inputId); throw error; }
   }
   private promptKey(prompt: Prompt): string { return prompt.approval?.deliveryKey ?? `prompt/${this.generation}/${prompt.token}/${prompt.index}`; }
-  private async clearPrompt(prompt: Prompt): Promise<void> {
+  private async clearPrompt(prompt: Prompt, outcome = 'Request closed in Codex.'): Promise<void> {
     this.prompts.delete(prompt.token);
     const key = this.promptKey(prompt);
     if (prompt.approval && this.state.approvalPending(prompt.approval.identity) && !this.state.ownsApprovalCard(key, prompt.token)) return;
     const messageId = this.state.cancelPrompt(key);
+    if (prompt.mcp) {
+      this.state.finishMcpApprovalCard(key, prompt.token);
+      if (messageId) await this.editMcpCard(key, prompt.binding.topicId, prompt.mcp.text, outcome);
+      return;
+    }
     if (messageId) {
       try {
         if (!await this.screens.close(key, prompt.approval ? 'Review closed' : 'Question closed'))
@@ -1412,6 +1499,13 @@ export class Bridge {
       catch { /* A stale keyboard cannot pass hasRequest/token checks. */ }
       finally { if (prompt.approval && !this.state.ownsApprovalCard(key, prompt.token)) this.state.invalidateApprovalMarkup(key); }
     }
+  }
+  private async editMcpCard(key: string, topicId: number, card: string, outcome: string): Promise<void> {
+    try {
+      await this.screens.edit(key, topicId, outcome + '\n\n' + card.replace('\n\nWaiting for your decision.', ''),
+        { inline_keyboard: [] }, { kind: 'approval', title: MCP_APPROVAL_TITLE, widgets: false });
+    } catch { /* The decision capability was already retired. */ }
+    this.state.invalidateApprovalMarkup(key);
   }
   private async retireTopicPrompts(threadId: string): Promise<void> {
     // A parent resume cannot replay child requests whose old destination controls were retired.
@@ -1425,7 +1519,7 @@ export class Bridge {
     for (const prompt of [...this.prompts.values()]) {
       if (prompt.asyncCallId && prompt.binding.threadId === threadId && prompt.request.params.turnId === turnId &&
           this.state.turnStop(threadId, turnId)?.status === 'completed') { await this.clearPrompt(prompt); continue; }
-      if (!prompt.asyncCallId && (string(prompt.request.params.threadId) || prompt.binding.threadId) === threadId &&
+      if (!prompt.asyncCallId && !prompt.submittingMcp && (string(prompt.request.params.threadId) || prompt.binding.threadId) === threadId &&
           (!prompt.request.params.turnId || prompt.request.params.turnId === turnId)) await this.clearPrompt(prompt);
     }
   }
@@ -1444,8 +1538,7 @@ export class Bridge {
       this.notice(prompt.binding.topicId, 'This approval is closed or cannot currently be verified. No decision was submitted.'); return;
     }
     const token = randomBytes(16).toString('hex');
-    const markup: Json = { inline_keyboard: [[...prompt.options.keys()].map(code => ({
-      text: code === 'a' ? 'Allow once' : code === 'c' ? 'Cancel turn' : 'Decline', callback_data: `r:${token}:${code}` }))] };
+    const markup = this.approvalKeyboard(prompt, token);
     const prepared = this.screens.replacement(prompt.approval.deliveryKey, markup);
     const replacement = this.state.replaceApprovalCard(prompt.approval.deliveryKey, prompt.token, token, prepared.markup, prepared.parts);
     if (!replacement) {

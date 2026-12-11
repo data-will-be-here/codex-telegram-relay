@@ -694,6 +694,21 @@ export class State {
   ownsApprovalCard(key: string, ownerToken: string): boolean {
     return this.db.prepare('SELECT ownerToken FROM approval_cards WHERE deliveryKey=?').get(key)?.ownerToken === ownerToken;
   }
+  finishMcpApprovalCard(key: string, ownerToken: string): void {
+    this.db.prepare("UPDATE approval_cards SET ownerToken='',at=? WHERE deliveryKey=? AND ownerToken=?").run(Date.now(), key, ownerToken);
+    this.db.prepare("UPDATE outbox SET status='cancelled' WHERE key=? AND status IN ('pending','held','sending')").run(key);
+  }
+  retireMcpApprovalCards(): { key: string; topicId: number; text: string }[] {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const live = "SELECT deliveryKey FROM approval_cards WHERE requestIdentity LIKE 'mcp/%' AND ownerToken!=''";
+      const messages = this.db.prepare(`SELECT key,topicId,text FROM outbox WHERE key IN (${live}) AND messageId IS NOT NULL`).all();
+      this.db.exec(`UPDATE outbox SET status='cancelled' WHERE key IN (${live}) AND status IN ('pending','held','sending')`);
+      this.db.exec(`UPDATE approval_cards SET ownerToken='' WHERE deliveryKey IN (${live})`);
+      this.db.exec('COMMIT');
+      return messages.map(row => ({ key: string(row.key), topicId: Number(row.topicId), text: string(row.text) }));
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
   approvalDeliveryActive(key: string): boolean {
     const row = this.db.prepare(`SELECT r.status AS requestStatus,o.status AS deliveryStatus FROM approval_cards c
       JOIN approval_requests r ON r.identity=c.requestIdentity JOIN outbox o ON o.key=c.deliveryKey WHERE c.deliveryKey=?`).get(key);
@@ -831,12 +846,15 @@ export class State {
     this.db.prepare(`DELETE FROM outbox
       WHERE at<? AND status IN ('sent','cancelled','pin-uncertain')
         AND key NOT IN (SELECT c.deliveryKey FROM approval_cards c JOIN approval_requests r ON r.identity=c.requestIdentity
-          WHERE r.status IN ('pending','consumed'))
+          WHERE r.status IN ('pending','consumed') AND (r.identity NOT LIKE 'mcp/%' OR c.ownerToken!=''))
         AND NOT (status='sent' AND key IN (
           SELECT 'topic-problem/' || attempt FROM topic_operations WHERE status IN ('failed','uncertain')
         ))`).run(cutoff);
-    this.db.prepare("DELETE FROM approval_cards WHERE at<? AND requestIdentity IN (SELECT identity FROM approval_requests WHERE status='resolved') AND deliveryKey NOT IN (SELECT key FROM outbox WHERE status='uncertain')").run(cutoff);
-    this.db.prepare("DELETE FROM approval_requests WHERE status='resolved' AND at<? AND identity NOT IN (SELECT requestIdentity FROM approval_cards)").run(cutoff);
+    this.db.prepare(`DELETE FROM approval_cards WHERE at<? AND
+      (requestIdentity IN (SELECT identity FROM approval_requests WHERE status='resolved') OR requestIdentity LIKE 'mcp/%' AND ownerToken='')
+      AND deliveryKey NOT IN (SELECT key FROM outbox WHERE status='uncertain')`).run(cutoff);
+    this.db.prepare(`DELETE FROM approval_requests WHERE (status='resolved' OR identity LIKE 'mcp/%' AND status='pending')
+      AND at<? AND identity NOT IN (SELECT requestIdentity FROM approval_cards)`).run(cutoff);
     this.db.prepare('DELETE FROM async_answers WHERE at<? AND threadId NOT IN (SELECT threadId FROM host_watch)').run(cutoff);
     this.db.prepare('DELETE FROM question_progress WHERE at<?').run(cutoff);
     this.db.prepare('DELETE FROM turn_tasks WHERE at<? AND NOT EXISTS (SELECT 1 FROM bindings b WHERE b.threadId=turn_tasks.threadId AND b.taskTurnId=turn_tasks.turnId)').run(cutoff);
