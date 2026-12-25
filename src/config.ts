@@ -1,8 +1,10 @@
-import { accessSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { isDeepStrictEqual } from 'node:util';
 import { object, string } from './types.js';
 
 export interface Config {
@@ -15,6 +17,8 @@ export interface Config {
   sessionScope?: 'all' | 'selected';
   ignoredThreadIds?: string[];
   outgoingFiles?: boolean;
+  /** Existing enabled installations and their pre-upgrade file jobs share the absent grant until the first revocation. */
+  outgoingFileGrant?: string;
   newSessions?: { enabled?: boolean; autoProjects?: boolean; projects: string[]; scratchRoot?: string };
 }
 
@@ -59,7 +63,7 @@ $privateSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
 $privateRoot = $env:CODEX_RELAY_PRIVATE_DIRECTORY
 $privateStage = 'inventory'
 $privateTargets = @($privateRoot)
-foreach ($privateName in @('config.json','bot.token','state.sqlite','state.sqlite-wal','state.sqlite-shm','relay.lock')) {
+foreach ($privateName in @('config.json','config.lock','bot.token','state.sqlite','state.sqlite-wal','state.sqlite-shm','relay.lock')) {
   $privateFile = Join-Path $privateRoot $privateName
   if (Test-Path -LiteralPath $privateFile) { $privateTargets += $privateFile }
 }
@@ -125,7 +129,11 @@ export function privateRead(path: string, maxBytes = 64 * 1024): string {
 
 /** Non-secret preferences: local file producers never need the bot credential. */
 export function readConfig(home: string): Config {
-  const raw = object(JSON.parse(privateRead(join(home, 'config.json'))));
+  return parseConfig(home, privateRead(join(home, 'config.json')));
+}
+
+function parseConfig(home: string, text: string): Config {
+  const raw = object(JSON.parse(text));
   if (raw.sessionScope !== undefined && raw.sessionScope !== 'all' && raw.sessionScope !== 'selected') throw new Error('Invalid session scope in configuration.');
   if (raw.version !== 1 || !Number.isSafeInteger(raw.ownerId) || Number(raw.ownerId) <= 0 ||
       !Array.isArray(raw.roots) || (raw.sessionScope !== 'all' && raw.roots.length === 0) || !raw.roots.every(x => typeof x === 'string' && isAbsolute(x))) {
@@ -142,6 +150,12 @@ export function readConfig(home: string): Config {
   }
   if (raw.sessionScope === 'all' || raw.sessionScope === 'selected') config.sessionScope = raw.sessionScope;
   if (raw.outgoingFiles !== undefined) config.outgoingFiles = raw.outgoingFiles;
+  if (raw.outgoingFileGrant !== undefined) {
+    if (typeof raw.outgoingFileGrant !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(raw.outgoingFileGrant)) {
+      throw new Error('Invalid outgoing file grant.');
+    }
+    config.outgoingFileGrant = raw.outgoingFileGrant;
+  }
   if (raw.newSessions !== undefined) {
     const creation = object(raw.newSessions);
     if ((creation.enabled !== undefined && typeof creation.enabled !== 'boolean') ||
@@ -184,35 +198,129 @@ export function loadConfig(home: string, options: { codexBinary?: string; recove
   return { config, token, binaryChanged: binary !== savedBinary };
 }
 
-export function saveConfig(home: string, config: Config, token?: string): void {
+function checkPrivateTarget(path: string): void {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error('Refusing to write a configuration link or special file.');
+}
+
+/** Separate from state.sqlite and relay.lock. A process exit releases SQLite's OS lock.
+ * Keep operations synchronous and take this lock before any state transaction. */
+export function withConfigLock<T>(home: string, operation: () => T): T {
   privateDirectory(home);
-  protectWindowsDirectory(home);
-  const files = [['config.json', JSON.stringify(config, null, 2) + '\n']];
-  if (token !== undefined) files.push(['bot.token', token + '\n']);
-  for (const [name, value] of files) {
-    const path = join(home, name!);
-    if (existsSync(path) && lstatSync(path).isSymbolicLink()) throw new Error('Refusing to write a configuration link.');
-    writeFileSync(path, value!, { mode: 0o600 });
-    chmodSync(path, 0o600);
+  const path = join(home, 'config.lock');
+  try { closeSync(openSync(path, 'wx', 0o600)); }
+  catch (error) { if (object(error).code !== 'EEXIST') throw error; }
+  checkPrivateTarget(path);
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+  const lock = new DatabaseSync(path);
+  try {
+    lock.exec('PRAGMA busy_timeout=10000; BEGIN IMMEDIATE');
+    return operation();
+  } finally { lock.close(); }
+}
+
+function atomicWrite(home: string, name: string, value: string): void {
+  const path = join(home, name);
+  checkPrivateTarget(path);
+  const temporary = join(home, `.${name}.${randomUUID()}.tmp`);
+  const fd = openSync(temporary, 'wx', 0o600);
+  try {
+    try { writeFileSync(fd, value); fsyncSync(fd); } finally { closeSync(fd); }
+    // Windows may briefly deny replacement while a different process reads the old file.
+    // Never truncate or remove the original as a fallback.
+    for (let attempt = 0; ; attempt++) {
+      try { renameSync(temporary, path); break; }
+      catch (error) {
+        if (process.platform !== 'win32' || attempt >= 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(string(object(error).code))) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * 2 ** attempt);
+      }
+    }
+  } catch (error) {
+    try { unlinkSync(temporary); } catch { /* The original is still intact. */ }
+    throw error;
   }
 }
 
-export function allowedDirectory(cwd: string, roots: readonly string[]): boolean {
+function serializeConfig(home: string, config: Config | Record<string, unknown>): string {
+  const text = JSON.stringify(config, null, 2) + '\n';
+  if (Buffer.byteLength(text) > 64 * 1024) throw new Error('Configuration exceeds the 64 KiB limit.');
+  parseConfig(home, text);
+  return text;
+}
+
+/** Initial pairing only. A second setup must not replace a completed pairing. */
+export function saveConfig(home: string, config: Config, token?: string): void {
+  withConfigLock(home, () => {
+    checkPrivateTarget(join(home, 'config.json'));
+    if (configExists(home)) throw new Error('Configuration already exists.');
+    checkPrivateTarget(join(home, 'bot.token'));
+    protectWindowsDirectory(home);
+    const text = serializeConfig(home, config);
+    if (token !== undefined) atomicWrite(home, 'bot.token', token + '\n');
+    atomicWrite(home, 'config.json', text);
+  });
+}
+
+/** Apply one local change to the latest preferences without replacing pairing data. */
+export function updateConfig(home: string, mutate: (current: Config) => void): Config {
+  return withConfigLock(home, () => {
+    checkPrivateTarget(join(home, 'config.json'));
+    checkPrivateTarget(join(home, 'bot.token'));
+    protectWindowsDirectory(home);
+    const text = privateRead(join(home, 'config.json'));
+    const before = parseConfig(home, text);
+    const current = structuredClone(before);
+    mutate(current);
+    if (before.ownerId !== current.ownerId) throw new Error('Local preferences cannot change the paired owner.');
+    // Keep unknown fields and leave computed defaults implicit until that setting actually changes.
+    const stored = object(JSON.parse(text));
+    const keys = new Set([...Object.keys(before), ...Object.keys(current)] as (keyof Config)[]);
+    for (const key of keys) if (!isDeepStrictEqual(before[key], current[key])) stored[key] = current[key];
+    atomicWrite(home, 'config.json', serializeConfig(home, stored));
+    return current;
+  });
+}
+
+export type DirectoryAccess = 'allowed' | 'unavailable' | 'denied';
+
+function containsDirectory(root: string, cwd: string): boolean {
+  const diff = relative(root, cwd);
+  return diff === '' || (!isAbsolute(diff) && diff !== '..' && !diff.startsWith(`..${sep}`));
+}
+
+/** A lexical match can justify waiting for a mount to return, never sending. */
+export function sessionDirectoryAccess(cwd: string, config: Pick<Config, 'roots' | 'sessionScope' | 'newSessions'>, ownedScratch = false): DirectoryAccess {
+  if (!isAbsolute(cwd)) return 'denied';
+  const scratch = ownedScratch && config.newSessions?.scratchRoot;
+  const roots = scratch ? [...config.roots, scratch] : config.roots;
+  let candidate: string;
   try {
-    const candidate = realpathSync(cwd);
-    return roots.some(root => {
-      const diff = relative(realpathSync(root), candidate);
-      return diff === '' || (!isAbsolute(diff) && diff !== '..' && !diff.startsWith(`..${sep}`));
-    });
-  } catch { return false; }
+    candidate = realpathSync(cwd);
+    if (!statSync(candidate).isDirectory()) return 'denied';
+  } catch {
+    return config.sessionScope === 'all' || roots.some(root => containsDirectory(root, cwd)) ? 'unavailable' : 'denied';
+  }
+  if (config.sessionScope === 'all') return 'allowed';
+  let unavailable = false;
+  for (const root of roots) {
+    try {
+      const current = realpathSync(root);
+      // Setup and projects add store canonical paths. A redirected root must not extend consent.
+      if (relative(root, current) === '' && containsDirectory(current, candidate)) return 'allowed';
+    } catch {
+      if (containsDirectory(root, candidate)) unavailable = true;
+    }
+  }
+  return unavailable ? 'unavailable' : 'denied';
+}
+
+export function allowedDirectory(cwd: string, roots: readonly string[]): boolean {
+  return sessionDirectoryAccess(cwd, { roots: [...roots] }) === 'allowed';
 }
 
 /** Automatic mode authorizes interactive session directories, without altering native execution policy. */
 export function allowedSessionDirectory(cwd: string, config: Pick<Config, 'roots' | 'sessionScope' | 'newSessions'>, ownedScratch = false): boolean {
-  if (config.sessionScope !== 'all') return allowedDirectory(cwd, config.roots) ||
-    ownedScratch && !!config.newSessions?.scratchRoot && allowedDirectory(cwd, [config.newSessions.scratchRoot]);
-  try { return isAbsolute(cwd) && statSync(realpathSync(cwd)).isDirectory(); }
-  catch { return false; }
+  return sessionDirectoryAccess(cwd, config, ownedScratch) === 'allowed';
 }
 
 function packageBinaries(root: string): string[] {

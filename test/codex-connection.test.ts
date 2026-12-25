@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { connectCodex, type ConnectionClient } from '../src/codex-connection.js';
-import { type Config } from '../src/config.js';
+import { connectCodex, saveCodexSelection, SelectionConflict, type ConnectionClient } from '../src/codex-connection.js';
+import { readConfig, saveConfig, updateConfig, type Config } from '../src/config.js';
 import { temporary } from './helpers.js';
 
 function fixture() {
@@ -40,6 +40,31 @@ class Client implements ConnectionClient {
   async probeReadOnly(): Promise<boolean> { this.events.push(`probe:${this.binary}`); return !this.invalidProbes.has(this.binary); }
   close(): void { this.closed = true; this.events.push(`close:${this.binary}`); }
 }
+
+test('saving a verified Codex selection preserves restrictions changed since relay startup', async () => {
+  const f = fixture();
+  try {
+    const home = join(f.config.roots[0]!, 'relay');
+    const managed = f.binary(f.managed);
+    saveConfig(home, f.config);
+    const startup = readConfig(home);
+    const selection = await connectCodex(startup, { createClient: () => new Client([]) });
+    selection.client.close();
+    assert.equal(selection.changed, true);
+    updateConfig(home, current => {
+      current.sessionScope = 'selected'; current.ignoredThreadIds = ['another-session']; current.outgoingFiles = false;
+      current.newSessions = { enabled: false, projects: [] };
+    });
+    const restricted = readConfig(home);
+    saveCodexSelection(home, startup, selection.config);
+    assert.deepEqual(readConfig(home), { ...restricted, codexBinary: managed, codexSelection: { mode: 'auto', source: 'managed' } });
+    updateConfig(home, current => { current.ignoredThreadIds = ['local-change']; });
+    const latest = readConfig(home);
+    assert.equal(latest.codexBinary, managed);
+    assert.throws(() => saveCodexSelection(home, startup, { ...startup, codexSelection: { mode: 'fixed' } }), SelectionConflict);
+    assert.deepEqual(readConfig(home), latest, 'A stale competing binary selection cannot overwrite the latest choice.');
+  } finally { f.close(); }
+});
 
 test('automatic native selection closes an incompatible managed candidate and keeps the previous working selection', async () => {
   const f = fixture(); const events: string[] = []; const clients: Client[] = [];

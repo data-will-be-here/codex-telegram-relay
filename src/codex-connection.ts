@@ -1,4 +1,18 @@
-import { codexCandidates, type CodexCandidate, type Config } from './config.js';
+import { codexCandidates, updateConfig, type CodexCandidate, type Config } from './config.js';
+
+export class SelectionConflict extends Error {}
+
+export function saveCodexSelection(home: string, expected: Config, selected: Config): void {
+  updateConfig(home, current => {
+    if (current.ownerId !== expected.ownerId || current.codexBinary !== expected.codexBinary ||
+        JSON.stringify(current.codexSelection) !== JSON.stringify(expected.codexSelection)) {
+      throw new SelectionConflict('Local selection or pairing changed. Restart the relay to use the saved configuration.');
+    }
+    current.codexBinary = selected.codexBinary;
+    if (selected.codexSelection) current.codexSelection = selected.codexSelection;
+    else delete current.codexSelection;
+  });
+}
 
 export interface ConnectionClient {
   connect(binary: string): Promise<void>;

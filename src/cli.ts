@@ -9,12 +9,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Bridge } from './bridge.js';
 import { CodexClient } from './codex.js';
-import { connectCodex } from './codex-connection.js';
+import { connectCodex, saveCodexSelection, SelectionConflict } from './codex-connection.js';
 import { relayVersion } from './runtime-info.js';
 import { latestCodexVersion } from './codex-release.js';
 import { Drafts } from './drafts.js';
 import { syncCommandMenu } from './commands.js';
-import { configExists, dataDirectory, loadConfig, readConfig, saveConfig, validateBinary, protectWindowsDirectory, allowedSessionDirectory, type Config } from './config.js';
+import { configExists, dataDirectory, loadConfig, readConfig, saveConfig, updateConfig, validateBinary, protectWindowsDirectory, allowedSessionDirectory, type Config } from './config.js';
 import { Files, type FileRequest } from './files.js';
 import { Outbox, TelegramClient, TelegramError } from './telegram.js';
 import { array, integer, object, string, type Json } from './types.js';
@@ -164,6 +164,7 @@ async function start(args: string[]): Promise<void> {
   }
   const override = binaryFlag(args);
   const { config, token } = loadConfig(home, { deferBinary: true });
+  let savedSelection = structuredClone(config);
   let selectionNeedsSave = false;
   if (args.includes('--codex-auto') && !override) { config.codexSelection = { mode: 'auto' }; selectionNeedsSave = true; }
   const telegram = new TelegramClient(token);
@@ -246,8 +247,14 @@ async function start(args: string[]): Promise<void> {
         const codex = selection.client; attemptClient = codex;
         if (stopping) break;
         if (selection.changed || selectionNeedsSave) {
-          try { saveConfig(home, selection.config); selectionNeedsSave = false; }
-          catch { selectionNeedsSave = true; console.error('Using the verified Codex connection, but its selection could not be saved. Local preferences will be retried after reconnect.'); }
+          try {
+            saveCodexSelection(home, savedSelection, selection.config);
+            savedSelection = selection.config; selectionNeedsSave = false;
+          } catch (error) {
+            selectionNeedsSave = !(error instanceof SelectionConflict);
+            console.error(error instanceof SelectionConflict ? error.message :
+              'Using the verified Codex connection, but its selection could not be saved. Local preferences will be retried after reconnect.');
+          }
         }
         config.codexBinary = selection.config.codexBinary;
         if (selection.config.codexSelection) config.codexSelection = selection.config.codexSelection;
@@ -309,7 +316,13 @@ async function start(args: string[]): Promise<void> {
           for (const raw of updates) {
             if (stopping || !connected) break;
             try { await bridge.update(object(raw)); }
-            catch (error) { console.error(string(object(error).message) || 'Input delivery failed.'); }
+            catch (error) {
+              console.error(string(object(error).message) || 'Input delivery failed.');
+              // A later offset would acknowledge the whole prefix, even an update we failed to journal.
+              // Poll again from durable state. Already admitted writes are never dispatched twice.
+              nextPollAt = Date.now() + 1000;
+              break;
+            }
           }
         }
       } catch (error) {
@@ -366,11 +379,11 @@ async function main(): Promise<void> {
   if (command === 'start') return start(args);
   if (command === 'send-file') return sendFile(args);
   if (command === 'new') {
-    const home = dataDirectory(); const config = readConfig(home);
-    if (args[1] === undefined && !args[2]) { console.log(JSON.stringify(config.newSessions ?? { projects: [] }, null, 2)); return; }
+    const home = dataDirectory();
+    if (args[1] === undefined && !args[2]) { console.log(JSON.stringify(readConfig(home).newSessions ?? { projects: [] }, null, 2)); return; }
     if (args[1] === 'disable' && !args[2]) {
-      if (config.newSessions) config.newSessions.enabled = false;
-      saveConfig(home, config); console.log('New session creation disabled. Restart the relay. Existing conversations and bindings are preserved.'); return;
+      updateConfig(home, config => { if (config.newSessions) config.newSessions.enabled = false; });
+      console.log('New session creation disabled. Restart the relay. Existing conversations and bindings are preserved.'); return;
     }
     if (args[1] !== 'enable' || !['--project', '--scratch-root'].includes(args[2] ?? '') || !args[3] || args[4] || !isAbsolute(args[3])) {
       throw new Error('Usage: new [enable --project ABSOLUTE_PATH | enable --scratch-root ABSOLUTE_PATH | disable]');
@@ -379,24 +392,25 @@ async function main(): Promise<void> {
     const within = (candidate: string, root: string): boolean => {
       const diff = relative(root, candidate); return !diff || !isAbsolute(diff) && diff !== '..' && !diff.startsWith(`..${sep}`);
     };
-    const creation = config.newSessions ?? { projects: [] };
     const forbidden = [home, process.env.CODEX_HOME ?? join(homedir(), '.codex')];
     if (forbidden.some(root => within(path, resolve(root)) || within(resolve(root), path))) throw new Error('Choose a directory outside relay data and CODEX_HOME.');
-    if (scratch) {
-      if ([...config.roots, ...creation.projects].some(root => within(path, root) || within(root, path))) throw new Error('Scratch root must be separate from project roots.');
-      let ancestor = path;
-      for (;;) { if (existsSync(join(ancestor, '.git'))) throw new Error('Scratch root must be outside Git repositories.'); const parent = dirname(ancestor); if (parent === ancestor) break; ancestor = parent; }
-    }
-    if (!existsSync(path)) {
-      if (!scratch || !existsSync(dirname(path)) || realpathSync(dirname(path)) !== dirname(path)) throw new Error('Create the parent directory locally first.');
-      mkdirSync(path, { mode: 0o700 });
-    }
-    if (!statSync(path).isDirectory() || lstatSync(path).isSymbolicLink() || realpathSync(path) !== path) throw new Error('Use an existing canonical directory, without links.');
-    if (!scratch && creation.scratchRoot && (within(path, creation.scratchRoot) || within(creation.scratchRoot, path))) throw new Error('Project must be separate from scratch root.');
-    if (!scratch && !creation.projects.includes(path) && creation.projects.length >= 100) throw new Error('At most 100 creation projects can be configured.');
-    config.newSessions = scratch ? { ...creation, enabled: true, scratchRoot: path } : { ...creation, enabled: true, projects: [...new Set([...creation.projects, path])] };
-    if (!scratch) config.roots = [...new Set([...config.roots, path])];
-    saveConfig(home, config);
+    updateConfig(home, config => {
+      const creation = config.newSessions ?? { projects: [] };
+      if (scratch) {
+        if ([...config.roots, ...creation.projects].some(root => within(path, root) || within(root, path))) throw new Error('Scratch root must be separate from project roots.');
+        let ancestor = path;
+        for (;;) { if (existsSync(join(ancestor, '.git'))) throw new Error('Scratch root must be outside Git repositories.'); const parent = dirname(ancestor); if (parent === ancestor) break; ancestor = parent; }
+      }
+      if (!existsSync(path)) {
+        if (!scratch || !existsSync(dirname(path)) || realpathSync(dirname(path)) !== dirname(path)) throw new Error('Create the parent directory locally first.');
+        mkdirSync(path, { mode: 0o700 });
+      }
+      if (!statSync(path).isDirectory() || lstatSync(path).isSymbolicLink() || realpathSync(path) !== path) throw new Error('Use an existing canonical directory, without links.');
+      if (!scratch && creation.scratchRoot && (within(path, creation.scratchRoot) || within(creation.scratchRoot, path))) throw new Error('Project must be separate from scratch root.');
+      if (!scratch && !creation.projects.includes(path) && creation.projects.length >= 100) throw new Error('At most 100 creation projects can be configured.');
+      config.newSessions = scratch ? { ...creation, enabled: true, scratchRoot: path } : { ...creation, enabled: true, projects: [...new Set([...creation.projects, path])] };
+      if (!scratch) config.roots = [...new Set([...config.roots, path])];
+    });
     console.log('New session location enabled. Native Codex loads its own project configuration and may initialize project trust. No sandbox, approval or model overrides are sent. Restart the relay to apply.'); return;
   }
   if (command === 'files') {
@@ -407,24 +421,25 @@ async function main(): Promise<void> {
       return;
     }
     if (args.length > 2 || (args[1] && !['enable', 'disable'].includes(args[1]))) throw new Error('Use files [enable|disable] or files status REQUEST_ID.');
-    const config = readConfig(home);
-    if (args[1]) { config.outgoingFiles = args[1] === 'enable'; saveConfig(home, config); }
+    const config = args[1] ? Files.setEnabled(home, args[1] === 'enable') : readConfig(home);
     console.log(`File export: ${config.outgoingFiles === true ? 'enabled' : 'disabled'}. Local setting; only this installation\u2019s paired owner can receive exports. Requires the updated relay to be running.`);
     return;
   }
   if (command === 'sessions' && args[1] === 'scope') {
     const mode = args[2];
     if (args[3] || (mode !== undefined && mode !== 'all' && mode !== 'selected')) throw new Error('Use sessions scope all or sessions scope selected.');
-    const home = dataDirectory(); const { config } = loadConfig(home, { deferBinary: true });
-    if (mode === 'selected' && !config.roots.length) throw new Error('No selected projects. Add roots with projects add PATH before enabling selected mode.');
-    if (mode) { config.sessionScope = mode; saveConfig(home, config); }
+    const home = dataDirectory();
+    const config = mode ? updateConfig(home, current => {
+      if (mode === 'selected' && !current.roots.length) throw new Error('No selected projects. Add roots with projects add PATH before enabling selected mode.');
+      current.sessionScope = mode;
+    }) : readConfig(home);
     console.log(`Session discovery: ${config.sessionScope === 'all' ? 'automatic (all interactive sessions and future projects)' : 'selected projects'}.${mode ? ' Restart the relay to apply; ignored sessions remain ignored.' : ''}`);
     return;
   }
   if (command === 'sessions' && ['ignore', 'unignore'].includes(args[1] ?? '')) {
     const prefix = args[2];
     if (!prefix || !/^[a-zA-Z0-9-]{6,128}$/u.test(prefix)) throw new Error('Usage: sessions ignore|unignore SESSION_ID_OR_UNIQUE_PREFIX');
-    const home = dataDirectory(); const { config } = loadConfig(home, { deferBinary: true });
+    const home = dataDirectory();
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(join(home, 'state.sqlite'), { readOnly: true });
     let matches: string[];
@@ -432,20 +447,20 @@ async function main(): Promise<void> {
     finally { db.close(); }
     if (matches.length !== 1) throw new Error('Session prefix must match exactly one existing topic. Use /sessions to see IDs.');
     const id = matches[0]!;
-    config.ignoredThreadIds = args[1] === 'ignore'
-      ? [...new Set([...(config.ignoredThreadIds ?? []), id])]
-      : (config.ignoredThreadIds ?? []).filter(value => value !== id);
-    saveConfig(home, config);
+    updateConfig(home, config => {
+      config.ignoredThreadIds = args[1] === 'ignore'
+        ? [...new Set([...(config.ignoredThreadIds ?? []), id])]
+        : (config.ignoredThreadIds ?? []).filter(value => value !== id);
+    });
     console.log(`Session ${id.slice(0, 8)} ${args[1] === 'ignore' ? 'ignored' : 'enabled'}. Restart the relay to apply. Native Codex state is unchanged.`);
     return;
   }
   if (command === 'projects' && args[1] === 'add') {
     const path = args[2];
     if (!path || !existsSync(path)) throw new Error('Usage: projects add EXISTING_PROJECT_DIRECTORY');
-    const home = dataDirectory(); const { config, token } = loadConfig(home, { deferBinary: true });
     const root = realpathSync(path);
     if (!statSync(root).isDirectory()) throw new Error('Project root must be a directory.');
-    config.roots = [...new Set([...config.roots, root])]; saveConfig(home, config, token);
+    updateConfig(dataDirectory(), config => { config.roots = [...new Set([...config.roots, root])]; });
     console.log('Project added. Restart the relay to apply.'); return;
   }
   if (command !== 'help' && command !== '--help' && command !== '-h') throw new Error('Unknown command. Run with --help.');

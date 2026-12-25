@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readConfig, saveConfig } from '../src/config.js';
 import { temporary } from './helpers.js';
 
@@ -12,7 +13,7 @@ test('optional creation customization persists projects and scratch; disable pre
     const home = join(temp.dir, 'relay'); const project = join(temp.dir, 'project'); const scratch = join(temp.dir, 'conversations');
     mkdirSync(project); const token = '12345:' + 'synthetic'.repeat(4);
     saveConfig(home, { version: 1, ownerId: 42, roots: [project], codexBinary: process.execPath }, token);
-    const run = (...args: string[]) => spawnSync(process.execPath, [resolve('dist/src/cli.js'), 'new', ...args], {
+    const run = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../src/cli.js', import.meta.url)), 'new', ...args], {
       encoding: 'utf8', windowsHide: true, env: { ...process.env, CODEX_TELEGRAM_RELAY_HOME: home },
     });
     assert.equal(run('enable', '--scratch-root', scratch).status, 0);
@@ -30,7 +31,7 @@ test('local creation settings reject private, repository and project scratch roo
   try {
     const home = join(temp.dir, 'relay'); const project = join(temp.dir, 'project'); mkdirSync(project);
     saveConfig(home, { version: 1, ownerId: 42, roots: [project], codexBinary: process.execPath });
-    const run = (...args: string[]) => spawnSync(process.execPath, [resolve('dist/src/cli.js'), 'new', ...args], {
+    const run = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../src/cli.js', import.meta.url)), 'new', ...args], {
       encoding: 'utf8', windowsHide: true, env: { ...process.env, CODEX_TELEGRAM_RELAY_HOME: home },
     });
     assert.equal(run('enable', '--scratch-root', join(home, 'work')).status, 1);

@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { temporary } from './helpers.js';
 
 interface StartupFailure { method: 'getMe' | 'getWebhookInfo'; statuses: number[]; retryAfter?: number; }
-async function runPolling(fatalCode?: number, startup?: StartupFailure): Promise<{ exit: number | null; starts: number; output: string; checks: number[] }> {
+async function runPolling(fatalCode?: number, startup?: StartupFailure, failJournal = false): Promise<{ exit: number | null; starts: number; output: string; checks: number[] }> {
   const temp = temporary();
   try {
     const home = join(temp.dir, 'private'); mkdirSync(home, { mode: 0o700 });
@@ -22,8 +22,9 @@ await import(${JSON.stringify(pathToFileURL(resolve('test/fake-proxy.mjs')).href
     writeFileSync(join(home, 'bot.token'), '123456789:synthetic-test-token-no-external-access', { mode: 0o600 });
     const preload = join(temp.dir, 'telegram-fixture.mjs');
     writeFileSync(preload, `import { appendFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 let polls = 0; let topic = 100; let startupChecks = 0;
-globalThis.fetch = async input => {
+globalThis.fetch = async (input, options) => {
   const url = new URL(String(input));
   if (url.hostname !== 'api.telegram.org') throw new Error('Unexpected external request');
   const method = url.pathname.split('/').at(-1);
@@ -42,6 +43,19 @@ globalThis.fetch = async input => {
   if (method === 'sendMessage') result = { message_id: 1001 };
   if (method === 'getUpdates') {
     polls++;
+    if (${failJournal}) {
+      const { offset } = JSON.parse(options.body);
+      appendFileSync(${JSON.stringify(startupTrace)}, JSON.stringify(offset ?? 0) + '\\n');
+      if (polls === 1 || polls === 2) {
+        const db = new DatabaseSync(${JSON.stringify(join(home, 'state.sqlite'))});
+        db.exec(polls === 1 ? "CREATE TRIGGER blocked BEFORE INSERT ON incoming WHEN NEW.id=8 BEGIN SELECT RAISE(FAIL,'journal unavailable'); END" : "DROP TRIGGER blocked");
+        db.close();
+        result = [7, 8, 9].filter(id => id >= (offset ?? 0)).map(id => ({
+          update_id: id, message: { message_id: id, from: { id: 42, is_bot: false }, chat: { id: 42, type: 'private' }, text: '/help' }
+        }));
+      } else { process.emit('SIGINT'); result = []; }
+      return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+    }
     const fatal = ${JSON.stringify(fatalCode ?? 0)};
     if (fatal) return new Response(JSON.stringify({ ok: false, error_code: fatal, description: 'Synthetic fatal polling rejection' }), { status: fatal });
     if (!startup && polls === 1) throw new TypeError('Synthetic network interruption');
@@ -64,6 +78,13 @@ globalThis.fetch = async input => {
       checks: existsSync(startupTrace) ? readFileSync(startupTrace, 'utf8').trim().split('\n').map(line => Number(JSON.parse(line))) : [] };
   } finally { temp.close(); }
 }
+
+test('polling never acknowledges a failed journal insert by accepting a later update in the batch', async () => {
+  const result = await runPolling(undefined, undefined, true);
+  assert.equal(result.exit, 0, result.output);
+  assert.deepEqual(result.checks, [0, 8, 10], result.output);
+  assert.equal(result.starts, 1);
+});
 
 test('Telegram polling failures and rate limits recover without restarting the native connection', async () => {
   const result = await runPolling();

@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readConfig, saveConfig } from '../src/config.js';
 import { temporary } from './helpers.js';
 
@@ -16,7 +17,7 @@ test('editing local preferences does not persist an unverified automatic executa
     saveConfig(home, { version: 1, ownerId: 42, roots: [f.dir], codexBinary: process.execPath, codexSelection: { mode: 'auto', source: 'path' } }, '12345:' + 'synthetic'.repeat(4));
     const token = readFileSync(join(home, 'bot.token'), 'utf8');
     for (const args of [['projects', 'add', project], ['sessions', 'scope', 'all']]) {
-      execFileSync(process.execPath, [resolve('dist/src/cli.js'), ...args], { windowsHide: true, timeout: 10_000,
+      execFileSync(process.execPath, [fileURLToPath(new URL('../src/cli.js', import.meta.url)), ...args], { windowsHide: true, timeout: 10_000,
         env: { ...process.env, CODEX_TELEGRAM_RELAY_HOME: home, CODEX_HOME: codexHome }, stdio: 'pipe' });
       const config = readConfig(home);
       assert.equal(config.codexBinary, process.execPath);

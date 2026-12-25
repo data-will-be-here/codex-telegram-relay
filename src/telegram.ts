@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { integer, object, string, type Json, type Telegram } from './types.js';
 import { type State, type Delivery, type DeliveryContext, type RichDeliveryPart } from './state.js';
-import { allowedSessionDirectory, type Config } from './config.js';
+import { sessionDirectoryAccess, type Config, type DirectoryAccess } from './config.js';
 import { formatMessages, splitFormatted, withoutFormatting, projectHeader, withProjectHeader, type FormattedText } from './format.js';
 import { approvalParts } from './approvals.js';
 import { AttachmentError, MAX_ATTACHMENT_BYTES } from './attachments.js';
@@ -129,24 +129,29 @@ export class Outbox {
   }
   constructor(private readonly state: State, private readonly telegram: Telegram,
     private readonly config: Pick<Config, 'ownerId' | 'roots' | 'sessionScope' | 'ignoredThreadIds' | 'newSessions'>, private readonly interval = 1100) {}
-  private allowed(context: DeliveryContext): boolean {
-    if (context.ownerNotice) return true;
+  private access(context: DeliveryContext): DirectoryAccess {
+    if (context.ownerNotice) return 'allowed';
     const binding = context.topicId === null ? context.sourceThreadId ? this.state.binding(context.sourceThreadId) : undefined : this.state.topic(context.topicId);
-    if (context.topicId !== null && !binding) return context.ownerNotice;
-    if (context.sourceThreadId && this.config.ignoredThreadIds?.includes(context.sourceThreadId)) return false;
-    if (context.topicId !== null && context.sourceThreadId && binding?.threadId !== context.sourceThreadId) return false;
-    if (binding && this.config.ignoredThreadIds?.includes(binding.threadId)) return false;
-    return [context.projectCwd, binding?.cwd].every(cwd => !cwd || allowedSessionDirectory(cwd, this.config, this.state.ownsScratch(cwd, context.sourceThreadId ?? binding?.threadId)));
+    if (context.topicId !== null && (!binding || context.sourceThreadId && binding.threadId !== context.sourceThreadId)) return 'denied';
+    if (binding && context.projectCwd && binding.cwd !== context.projectCwd) return 'denied';
+    const threadId = context.sourceThreadId ?? binding?.threadId;
+    if (threadId && this.config.ignoredThreadIds?.includes(threadId)) return 'denied';
+    const cwd = context.projectCwd ?? binding?.cwd;
+    return cwd ? sessionDirectoryAccess(cwd, this.config, this.state.ownsScratch(cwd, threadId)) : 'allowed';
   }
-  private check(delivery: Delivery): void {
-    if (this.allowed(delivery) && (!delivery.key.startsWith('prompt/approval/') || this.state.approvalDeliveryActive(delivery.key))) return;
-    this.state.cancelDelivery(delivery.id);
+  private check(delivery: Delivery, pauseText?: () => void): void {
+    const access = delivery.key.startsWith('prompt/approval/') && !this.state.approvalDeliveryActive(delivery.key)
+      ? 'denied' : this.access(delivery);
+    if (access === 'allowed') return;
+    if (access === 'unavailable') this.persistAnswer(delivery.id, pauseText ?? (() => this.state.retryDelivery(delivery.id, 0)));
+    else this.state.cancelDelivery(delivery.id);
     throw new DeliveryCancelled();
   }
   private finalPin(delivery: Delivery): { ownerId: number; context: DeliveryContext } | undefined {
     if (!/^(?:final\/|attention\/final-widget-fallback\/final\/)/u.test(delivery.key) || !delivery.sourceThreadId) return;
     const binding = this.state.binding(delivery.sourceThreadId);
-    if (this.allowed(delivery) && binding?.topicId === delivery.topicId && binding.cwd === delivery.projectCwd)
+    // Keep the first receipt while offline. The pin itself requires a fresh check when dequeued.
+    if (this.access(delivery) !== 'denied' && binding?.topicId === delivery.topicId && binding.cwd === delivery.projectCwd)
       return { ownerId: this.config.ownerId, context: delivery };
   }
   private async pinMessage(messageId: number): Promise<{ status: 'pending' | 'pinned' | 'failed' | 'uncertain'; retryAt: number }> {
@@ -166,16 +171,18 @@ export class Outbox {
     const card = this.state.nextWidgetPin(guard.generation, Date.now());
     if (!card || card.messageId === null) return false;
     const context = { topicId: card.binding.topicId, projectCwd: card.binding.cwd, sourceThreadId: card.binding.threadId, ownerNotice: false };
-    const valid = (): boolean => {
-      const binding = this.state.binding(card.binding.threadId);
-      return this.allowed(context) && binding?.topicId === card.binding.topicId && binding.cwd === card.binding.cwd &&
-        this.state.widgetCard(card.binding.threadId, card.turnId)?.generation === guard.generation;
+    const ready = (): boolean => {
+      if (this.state.widgetCard(card.binding.threadId, card.turnId)?.generation !== guard.generation) return false;
+      const access = this.access(context);
+      if (access === 'unavailable') this.state.widgetPinResult(card.id, 'pending', Date.now() + 5000);
+      if (access === 'denied') this.state.widgetPinResult(card.id, 'cancelled');
+      return access === 'allowed';
     };
-    if (!valid()) { this.state.widgetPinResult(card.id, 'cancelled'); return true; }
+    if (!ready()) return false;
     try {
       if (!await guard.allowed(card)) { this.state.widgetPinResult(card.id, 'pending', Date.now() + 5000); return false; }
     } catch { this.state.widgetPinResult(card.id, 'pending', Date.now() + 5000); return false; }
-    if (!valid()) { this.state.widgetPinResult(card.id, 'cancelled'); return true; }
+    if (!ready()) return false;
     if (!this.state.claimWidgetPin(card.id, card.messageId)) return false;
     const { status, retryAt } = await this.pinMessage(card.messageId);
     this.persistWidget(`pin/${card.id}`, () => this.state.widgetPinResult(card.id, status, retryAt));
@@ -199,18 +206,22 @@ export class Outbox {
     this.widgetSending = true;
     try {
       const context = { topicId: card.binding.topicId, projectCwd: card.binding.cwd, sourceThreadId: card.binding.threadId, ownerNotice: false };
-      const binding = this.state.binding(card.binding.threadId);
-      if (!this.allowed(context) || binding?.topicId !== card.binding.topicId || binding.cwd !== card.binding.cwd) {
-        this.state.widgetResult(card.id, 'retired'); return false;
-      }
+      const ready = (): boolean => {
+        const access = this.access(context);
+        if (access === 'unavailable') this.state.widgetResult(card!.id, card!.delivery, Date.now() + 5000);
+        if (access === 'denied') this.state.widgetResult(card!.id, 'retired');
+        return access === 'allowed';
+      };
+      if (!ready()) return false;
       if (!await guard.allowed(card)) {
         this.state.widgetResult(card.id, card.delivery, now + 5000); return false;
       }
       // Events, detach or completion may have arrived during native authorization.
       const fresh = this.state.widgetCards(card.binding.threadId).find(current => current.id === card!.id);
       if (!fresh || fresh.generation !== guard.generation || !['new', 'active'].includes(fresh.delivery) ||
-          fresh.delivery === 'new' && fresh.snapshot.finishedAt !== null || !this.allowed(context)) return false;
+          fresh.delivery === 'new' && fresh.snapshot.finishedAt !== null) return false;
       card = fresh;
+      if (!ready()) return false;
       const editing = card.messageId !== null;
       const data = widgetData(card);
       if (!this.state.claimWidget(card.id, editing)) return false;
@@ -266,10 +277,13 @@ export class Outbox {
       catch { this.nextAnswerWriteAt = Date.now() + 3000; return false; }
     }
     let cancelled = false;
-    for (const context of this.state.deliveryContexts()) if (!this.allowed(context)) {
-      this.state.cancelContext(context); cancelled = true;
+    const paused: DeliveryContext[] = [];
+    for (const context of this.state.deliveryContexts()) {
+      const access = this.access(context);
+      if (access === 'unavailable') paused.push(context);
+      if (access === 'denied') { this.state.cancelContext(context); cancelled = true; }
     }
-    const delivery = this.state.next();
+    const delivery = this.state.next(paused);
     if (!delivery) return cancelled;
     const binding = delivery.topicId === null ? undefined : this.state.topic(delivery.topicId);
     this.state.sending(delivery.id);
@@ -319,10 +333,17 @@ export class Outbox {
         let retries = 0;
         try {
           while (true) {
-            this.check(delivery);
+            this.check(delivery, index === 0 ? undefined : () => {
+              const parts = chunks.map((part): RichDeliveryPart => {
+                const formatted = withProjectHeader(part, project, delivery.sessionName, delivery.projectLabel);
+                return part.plain ? { method: 'sendMessage', params: { text: formatted.text } }
+                  : { method: 'sendMessage', params: { ...formatted }, fallbackText: part };
+              });
+              this.state.pauseTextDelivery(delivery.id, parts, index, messageId);
+            });
             try {
               messageId = integer(object(await this.telegram.call('sendMessage', params)).message_id) ?? null;
-              if (delivery.key.startsWith('attention/final-widget-fallback/') && (!messageId || messageId < 1)) throw new TelegramError('Result text receipt was not confirmed.', 0);
+              if ((chunks.length > 1 || delivery.key.startsWith('attention/final-widget-fallback/')) && (!messageId || messageId < 1)) throw new TelegramError('Result text receipt was not confirmed.', 0);
               break;
             }
             catch (error) {
@@ -423,7 +444,7 @@ export class Outbox {
           try {
             const sent = part.method === 'sendDocument' ? await this.uploadResultDocument(part, params) : await this.telegram.call(part.method, params);
             messageId = integer(object(sent).message_id) ?? null;
-            if ((result || approval || screen) && (!messageId || messageId < 1)) throw new TelegramError('Review/result part receipt was not confirmed.', 0);
+            if ((parts.length > 1 || result || approval || screen || delivery.key.startsWith('attention/final-widget-fallback/')) && (!messageId || messageId < 1)) throw new TelegramError('Review/result part receipt was not confirmed.', 0);
             break;
           }
           catch (error) {
@@ -501,7 +522,13 @@ export class Outbox {
         }
         if (part.method === 'sendMessage' && Array.isArray(part.params.entities) && error instanceof TelegramError && error.status === 400 &&
             /can't parse entities|entity.*(?:URL|offset|length|invalid)|wrong HTTP URL/iu.test(error.message)) {
-          delete part.params.entities;
+          if (part.fallbackText) {
+            const limit = 3500 - projectHeader(project, delivery.sessionName, delivery.projectLabel).length - 2;
+            const plain = formatMessages(withoutFormatting(part.fallbackText), false, limit);
+            parts.splice(index, 1, ...plain.map((chunk): RichDeliveryPart => ({
+              method: 'sendMessage', params: { text: withProjectHeader(chunk, project, delivery.sessionName, delivery.projectLabel).text },
+            })));
+          } else delete part.params.entities;
           this.state.saveRichPlan(delivery.id, parts);
           index--; continue;
         }

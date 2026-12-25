@@ -1,10 +1,58 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, linkSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
-import { codexCandidates, loadConfig, readConfig, saveConfig, validateBinary, findCodex, type Config } from '../src/config.js';
+import { codexCandidates, loadConfig, readConfig, saveConfig, updateConfig, validateBinary, findCodex, type Config } from '../src/config.js';
 import { temporary } from './helpers.js';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+
+test('concurrent local writers merge changes and an interrupted writer releases its lock without publishing', async () => {
+  const f = temporary();
+  try {
+    saveConfig(f.dir, { version: 1, ownerId: 42, roots: [f.dir], codexBinary: process.execPath });
+    const path = join(f.dir, 'config.json'); const original = readFileSync(path, 'utf8');
+    const script = `
+      import { updateConfig } from ${JSON.stringify(new URL('../src/config.js', import.meta.url).href)};
+      updateConfig(process.argv[1], config => {
+        config.ignoredThreadIds = [...(config.ignoredThreadIds ?? []), process.argv[2]];
+        if (process.argv[2] === 'interrupted') process.exit(37);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      });
+    `;
+    const options = { windowsHide: true, timeout: 30_000 };
+    const args = ['--input-type=module', '-e', script, f.dir];
+    const interrupted = spawnSync(process.execPath, [...args, 'interrupted'], { ...options, encoding: 'utf8' });
+    assert.equal(interrupted.status, 37, interrupted.stderr);
+    assert.equal(readFileSync(path, 'utf8'), original);
+    // Windows may prevent replacement until a reader closes its handle.
+    const fd = process.platform === 'win32' ? undefined : openSync(path, 'r');
+    try {
+      const results = await Promise.allSettled(['first', 'second'].map(id => promisify(execFile)(process.execPath, [...args, id], options)));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+      if (fd !== undefined) assert.equal(readFileSync(fd, 'utf8'), original, 'Readers holding the previous file see a complete old snapshot.');
+    } finally { if (fd !== undefined) closeSync(fd); }
+    assert.deepEqual(readConfig(f.dir).ignoredThreadIds?.sort(), ['first', 'second']);
+    if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600);
+  } finally { f.close(); }
+});
+
+test('repeated setup, invalid preferences and linked configuration files preserve the original pairing', () => {
+  const f = temporary();
+  try {
+    const path = join(f.dir, 'config.json'); const token = '12345:' + 'synthetic'.repeat(4);
+    const config: Config = { version: 1, ownerId: 42, roots: [f.dir], codexBinary: process.execPath };
+    saveConfig(f.dir, config, token);
+    const before = readFileSync(path, 'utf8');
+    assert.throws(() => saveConfig(f.dir, { ...config, ownerId: 99 }, 'replacement'), /already exists/u);
+    assert.throws(() => updateConfig(f.dir, current => { current.ownerId = 99; }), /paired owner/u);
+    assert.throws(() => updateConfig(f.dir, current => { current.roots = []; }), /Invalid configuration/u);
+    linkSync(path, join(f.dir, 'linked'));
+    assert.throws(() => updateConfig(f.dir, current => { current.sessionScope = 'all'; }), /link/u);
+    assert.equal(readFileSync(path, 'utf8'), before);
+    assert.equal(readFileSync(join(f.dir, 'bot.token'), 'utf8').trim(), token);
+  } finally { f.close(); }
+});
 
 test('automatic Codex discovery prefers the current managed installation over a PATH executable', () => {
   const f = temporary(); const previousPath = process.env.PATH; const previousHome = process.env.CODEX_HOME;
@@ -124,9 +172,12 @@ test('local session preferences persist without changing the bot token', () => {
     const config = { version: 1 as const, ownerId: 42, roots: [temp.dir], codexBinary: process.execPath };
     saveConfig(temp.dir, config, String(12345) + ':' + 'synthetic'.repeat(4));
     const before = readFileSync(join(temp.dir, 'bot.token'), 'utf8');
+    const existing = { ...config, futurePreference: { keep: true } };
+    writeFileSync(join(temp.dir, 'config.json'), JSON.stringify(existing));
     assert.equal(loadConfig(temp.dir).config.ignoredThreadIds, undefined);
-    saveConfig(temp.dir, { ...config, ignoredThreadIds: ['thread-a'] });
+    updateConfig(temp.dir, current => { current.ignoredThreadIds = ['thread-a']; });
     assert.deepEqual(loadConfig(temp.dir).config.ignoredThreadIds, ['thread-a']);
+    assert.deepEqual(JSON.parse(readFileSync(join(temp.dir, 'config.json'), 'utf8')), { ...existing, ignoredThreadIds: ['thread-a'] });
     assert.equal(readFileSync(join(temp.dir, 'bot.token'), 'utf8'), before);
     writeFileSync(join(temp.dir, 'config.json'), JSON.stringify({ ...config, ignoredThreadIds: [42] }));
     assert.throws(() => loadConfig(temp.dir), /Invalid ignored session/u);

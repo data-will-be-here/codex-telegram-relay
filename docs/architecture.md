@@ -1,5 +1,17 @@
 # Architecture and compatibility
 
+## Delivery recovery and local upgrades (unreleased)
+
+Telegram polling commits a contiguous prefix of each batch. If journaling fails, the relay stops processing that batch and polls again from the durable offset. A journaled instruction with an uncertain native outcome still requires owner review.
+
+On a live completion, the relay saves the thread, turn, topic, directory and original cursor in `pending_finals` before reading Codex. Saving a final, conditionally advancing the cursor and retiring the marker share a transaction. Discovery checks unresolved IDs in the same ten recent turns used on reconnect. If a full window omits a known completion, the relay closes the gap with one topic warning. For shorter histories it waits for three successful reconciliation reads missing that turn. Connection errors do not count. A late duplicate cannot rewind a newer cursor. Recovery can follow a repaired topic for the same thread and directory. Changing directory or revoking access retires the old result.
+
+Temporary directory outages pause affected deliveries. Other projects continue, even when the paused project fills the active queue. Multipart delivery resumes at the confirmed boundary. Unknown sends retain their existing uncertainty handling. Before starting or steering a turn, the bridge rechecks the live attachment, native thread, topic and directory after asynchronous reads.
+
+Local writers serialize changes through a separate SQLite lock in `config.lock`, reread current settings and atomically replace the configuration. File admission and the final upload claim use the current export permission. A previously enabled, unversioned installation keeps its pending jobs until their original ten-minute expiry or the first disable, whichever comes first. Disabling rotates the permission and invalidates unclaimed work. An upload already claimed may finish.
+
+For an upgrade, stop the old relay, back up the private state directory and use the CLI and worker from the same build. Opening the new state adds `pending_finals` and a nullable `file_jobs.exportGrant` column. Older workers do not enforce the new permission checks. Before rollback, stop the worker and reconcile any external actions and uncertain receipts against a compatible snapshot. Do not replay a saved queue blindly.
+
 ## Interface language
 
 Relay-generated controls, notices, approval-preview warnings and scratch-workspace labels use English consistently, independently of Telegram's app language. The command list has one English description per command, shared by `/help` and startup registration. Startup overwrites both the default owner-chat scope and the legacy Russian owner-chat scope with that same list, migrating existing installations without resetting pairing or permissions. Native/user text is not translated. Already persisted message/approval bodies keep their original text and delivery identity.

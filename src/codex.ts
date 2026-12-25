@@ -14,6 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { array, object, string, type Codex, type Json, type RpcRequest, type Session, type UserInput, type ModelSettings, type SessionDefaults, type PermissionPatch, type PermissionSnapshot } from './types.js';
 
 const MAX_DISCOVERED_SESSIONS = 64;
+export const RECENT_TURNS = 10;
 const METADATA_READ_CONCURRENCY = 8;
 
 export class RpcError extends Error {
@@ -405,7 +406,7 @@ export class CodexClient extends EventEmitter implements Codex {
   async turns(threadId: string, timeoutMs?: number): Promise<Json[]> {
     try {
       // Display summaries retain agent replies while excluding enormous historical tool outputs.
-      return array(object(await this.call('thread/turns/list', { threadId, limit: 10, sortDirection: 'desc', itemsView: 'summary' }, timeoutMs)).data).map(object);
+      return array(object(await this.call('thread/turns/list', { threadId, limit: RECENT_TURNS, sortDirection: 'desc', itemsView: 'summary' }, timeoutMs)).data).map(object);
     } catch (error) {
       // A reserved rollout path is not proof of materialization. Keep this state distinct from readable empty history.
       if (error instanceof RpcError && !error.uncertain &&

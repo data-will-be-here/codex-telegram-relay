@@ -3,7 +3,7 @@ import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, un
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { privateDirectory } from './config.js';
-import { object, string, type Binding, type Json, type MessageMode, type SessionDefaults } from './types.js';
+import { displayName, object, string, type Binding, type Json, type MessageMode, type SessionDefaults } from './types.js';
 import { type ViewMode, type WidgetCard, type WidgetDelivery } from './widget-types.js';
 import { type FormattedText } from './format.js';
 import { type ScreenSpec } from './screen-types.js';
@@ -108,6 +108,8 @@ export class State {
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
         CREATE TABLE IF NOT EXISTS bindings(threadId TEXT PRIMARY KEY, topicId INTEGER NOT NULL UNIQUE, cwd TEXT NOT NULL, title TEXT NOT NULL, lastTurn TEXT);
         CREATE TABLE IF NOT EXISTS incoming(id INTEGER PRIMARY KEY, topicId INTEGER, status TEXT NOT NULL, at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS pending_finals(threadId TEXT NOT NULL, turnId TEXT NOT NULL, topicId INTEGER NOT NULL, cwd TEXT NOT NULL,
+          baseline TEXT, misses INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(threadId,turnId));
         CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, topicId INTEGER, text TEXT NOT NULL, markup TEXT, status TEXT NOT NULL DEFAULT 'pending', messageId INTEGER, at INTEGER NOT NULL, projectCwd TEXT);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS topic_rename_menus(token TEXT PRIMARY KEY, threadId TEXT NOT NULL, topicId INTEGER NOT NULL, cwd TEXT NOT NULL, deliveryKey TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0, messageId INTEGER);
@@ -384,7 +386,8 @@ export class State {
     return false;
   }
   sessionDeliveryBusy(threadId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM outbox WHERE sourceThreadId=? AND key NOT LIKE 'notice/final-pin/%' AND status IN ('pending','blocked','deferred','held','sending') LIMIT 1").get(threadId) ||
+    return !!this.db.prepare("SELECT 1 FROM pending_finals WHERE threadId=? LIMIT 1").get(threadId) ||
+      !!this.db.prepare("SELECT 1 FROM outbox WHERE sourceThreadId=? AND key NOT LIKE 'notice/final-pin/%' AND status IN ('pending','blocked','deferred','held','sending') LIMIT 1").get(threadId) ||
       !!this.db.prepare("SELECT 1 FROM widget_cards WHERE threadId=? AND delivery IN ('sending','editing') LIMIT 1").get(threadId) ||
       !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_jobs'").get() &&
       !!this.db.prepare("SELECT 1 FROM file_jobs WHERE threadId=? AND status IN ('preparing','pending','sending') LIMIT 1").get(threadId);
@@ -464,7 +467,9 @@ export class State {
     try {
       const previous = this.binding(threadId);
       this.db.prepare('INSERT INTO bindings(threadId,topicId,cwd,title) VALUES(?,?,?,?) ON CONFLICT(threadId) DO UPDATE SET topicId=excluded.topicId,cwd=excluded.cwd,title=excluded.title,titlePending=0').run(threadId, topicId, cwd, title);
+      if (previous && previous.cwd !== cwd) this.retireFinals(threadId, previous.cwd);
       if (previous && previous.topicId !== topicId) {
+        this.db.prepare('UPDATE pending_finals SET topicId=? WHERE threadId=? AND topicId=? AND cwd=?').run(topicId, threadId, previous.topicId, cwd);
         this.db.prepare("UPDATE outbox SET status='cancelled' WHERE topicId=? AND key LIKE 'prompt/%' AND status IN ('pending','blocked','held')").run(previous.topicId);
         this.db.prepare("UPDATE outbox SET topicId=?,status=CASE WHEN key LIKE 'final/%' THEN 'deferred' ELSE 'pending' END WHERE topicId=? AND status IN ('pending','blocked','deferred')").run(topicId, previous.topicId);
       }
@@ -478,6 +483,58 @@ export class State {
     this.db.prepare('UPDATE bindings SET lastTurn=? WHERE threadId=? AND lastTurn IS ?').run(turnId, threadId, expected);
   }
   deliveryExists(key: string): boolean { return !!this.db.prepare('SELECT 1 FROM outbox WHERE key=? UNION ALL SELECT 1 FROM widget_answers WHERE deliveryKey=? LIMIT 1').get(key, key); }
+  // Persist only the identity before the first fallible native read. A later lastTurn must not hide this result.
+  expectFinal(binding: Binding, turnId: string): string | null | undefined {
+    if (this.deliveryExists(`final/${binding.threadId}/${turnId}`)) return;
+    const inserted = this.db.prepare('INSERT OR IGNORE INTO pending_finals(threadId,turnId,topicId,cwd,baseline) VALUES(?,?,?,?,?)')
+      .run(binding.threadId, turnId, binding.topicId, binding.cwd, binding.lastTurn);
+    if (inserted.changes) return;
+    // A replay must compare against the original cursor, even after a later turn has succeeded.
+    return this.db.prepare('SELECT baseline FROM pending_finals WHERE threadId=? AND turnId=?')
+      .get(binding.threadId, turnId)?.baseline as string | null;
+  }
+  retireDeniedFinals(denied: (threadId: string, cwd: string) => boolean): void {
+    for (const row of this.db.prepare('SELECT DISTINCT threadId,cwd FROM pending_finals').all()) {
+      const threadId = string(row.threadId), cwd = string(row.cwd);
+      if (!denied(threadId, cwd)) continue;
+      this.db.exec('BEGIN IMMEDIATE');
+      try { this.retireFinals(threadId, cwd); this.db.exec('COMMIT'); }
+      catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    }
+  }
+  pendingFinals(binding: Binding): string[] {
+    return this.db.prepare('SELECT turnId FROM pending_finals WHERE threadId=? AND topicId=? AND cwd=? ORDER BY rowid')
+      .all(binding.threadId, binding.topicId, binding.cwd).map(row => string(row.turnId));
+  }
+  commitFinal(binding: Binding, turnId: string, text: string, previous: string | null | undefined,
+    widget?: { token: string; parts: RichDeliveryPart[] }): void {
+    const key = `final/${binding.threadId}/${turnId}`;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.deliveryExists(key)) {
+        if (!widget || !this.enqueueWidgetAnswer(key, binding, text, widget.token, widget.parts))
+          this.enqueue(key, binding.topicId, text, null, binding.cwd, binding.threadId, displayName(binding));
+        if (previous !== undefined) this.baselineIfCurrent(binding.threadId, turnId, previous);
+      }
+      this.db.prepare('DELETE FROM pending_finals WHERE threadId=? AND turnId=?').run(binding.threadId, turnId);
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  reportFinalGap(binding: Binding, turnId: string, text: string, fullWindow: boolean): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // Allow short snapshots to catch up. Failed reads never count towards the limit.
+      const row = this.db.prepare('UPDATE pending_finals SET misses=misses+1 WHERE threadId=? AND turnId=? AND topicId=? AND cwd=? RETURNING misses')
+        .get(binding.threadId, turnId, binding.topicId, binding.cwd);
+      const report = !!row && (fullWindow || Number(row.misses) >= 3);
+      if (report) {
+        this.retireFinals(binding.threadId, binding.cwd, turnId);
+        this.enqueue(`attention/final-gap/${binding.threadId}/${turnId}`, binding.topicId, text, null, binding.cwd, binding.threadId);
+      }
+      this.db.exec('COMMIT');
+      return report;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
   enqueueScreen(key: string, topicId: number | null, text: string, markup: Json | null, parts: RichDeliveryPart[], ownerNotice = false): void {
     if (this.deliveryExists(key)) return;
     this.db.exec('BEGIN IMMEDIATE');
@@ -512,13 +569,13 @@ export class State {
   enqueueWidgetAnswer(key: string, binding: Binding, text: string, token: string, part: RichDeliveryPart | RichDeliveryPart[]): boolean {
     if (this.deliveryExists(key)) return true;
     if (Number(this.db.prepare('SELECT count(*) AS n FROM widget_answers').get()?.n ?? 0) >= 10_000) return false;
-    this.db.exec('BEGIN IMMEDIATE');
+    this.db.exec('SAVEPOINT widget_answer');
     try {
       this.enqueue(key, binding.topicId, text, null, binding.cwd, binding.threadId, binding.taskName || binding.sessionName);
       this.db.prepare('INSERT INTO widget_answers(deliveryKey,token,binding,text,multipartSafe) VALUES(?,?,?,?,1)').run(key, token, JSON.stringify(binding), text);
       this.db.prepare('UPDATE outbox SET text=?,richPlan=? WHERE key=?').run(text, JSON.stringify(Array.isArray(part) ? part : [part]), key);
-      this.db.exec('COMMIT'); return true;
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      this.db.exec('RELEASE widget_answer'); return true;
+    } catch (error) { this.db.exec('ROLLBACK TO widget_answer; RELEASE widget_answer'); throw error; }
   }
   widgetAnswer(token: string): { binding: Binding; text: string; messageId: number | null } | undefined {
     const row = this.db.prepare(`SELECT a.binding,a.text,COALESCE(a.messageId,CASE WHEN o.nextPart>=json_array_length(o.richPlan) THEN o.messageId END) AS receipt
@@ -603,7 +660,26 @@ export class State {
   closeTopicRenameMenus(topicId: number): void {
     this.db.prepare('UPDATE topic_rename_menus SET closed=1 WHERE topicId=?').run(topicId);
   }
-  sessionDirectory(threadId: string, cwd: string): void { this.db.prepare('UPDATE bindings SET cwd=? WHERE threadId=? AND cwd!=?').run(cwd, threadId, cwd); }
+  private retireFinals(threadId: string, cwd: string, turnId: string | null = null): void {
+    // Preserve deduplication if either a history read or a late event repeats a retired result.
+    const removed = this.db.prepare(`DELETE FROM pending_finals WHERE threadId=? AND cwd=? AND (? IS NULL OR turnId=?)
+      RETURNING turnId,topicId`).all(threadId, cwd, turnId, turnId);
+    for (const row of removed) {
+      this.db.prepare(`INSERT OR IGNORE INTO outbox(key,topicId,text,status,at,projectCwd,sourceThreadId)
+        VALUES(?,?,'','cancelled',?,?,?)`).run(`final/${threadId}/${row.turnId}`, row.topicId!, Date.now(), cwd, threadId);
+      this.db.prepare('DELETE FROM replies WHERE threadId=? AND turnId=?').run(threadId, row.turnId!);
+    }
+  }
+  sessionDirectory(threadId: string, cwd: string): void {
+    const previous = this.db.prepare('SELECT cwd FROM bindings WHERE threadId=? AND cwd<>?').get(threadId, cwd);
+    if (!previous) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('UPDATE bindings SET cwd=? WHERE threadId=?').run(cwd, threadId);
+      this.retireFinals(threadId, string(previous.cwd));
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
   sessionName(threadId: string, name: string): void {
     const label = Array.from(name.replace(/[\x00-\x1f\x7f]/gu, ' ').replace(/\s+/gu, ' ').trim()).slice(0, 80).join('') || threadId.slice(0, 8);
     this.db.prepare('UPDATE bindings SET sessionName=? WHERE threadId=?').run(label, threadId);
@@ -788,12 +864,21 @@ export class State {
       AND (status!='held' OR (SELECT count(*) FROM outbox WHERE status IN ('pending','blocked'))<${MAX_ACTIVE_DELIVERIES})`)
       .run(JSON.stringify(markup), key, ownerToken).changes) > 0;
   }
-  next(): Delivery | undefined {
-    this.db.exec(`UPDATE outbox SET status='pending' WHERE id IN (
+  next(paused: readonly DeliveryContext[] = []): Delivery | undefined {
+    // A disconnected volume can occupy the entire active queue. While it is offline,
+    // select the next reachable item directly, including deferred finals, without
+    // changing paused rows or their retry deadlines.
+    if (!paused.length) this.db.exec(`UPDATE outbox SET status='pending' WHERE id IN (
       SELECT id FROM outbox WHERE status='deferred' ORDER BY CASE WHEN key LIKE 'attention/%' THEN 0 ELSE 1 END,id
       LIMIT MAX(0,${MAX_ACTIVE_DELIVERIES}-(SELECT count(*) FROM outbox WHERE status='pending'))
     )`);
-    const row = this.db.prepare(`SELECT *,${OWNER_NOTICE_SQL} AS ownerNotice FROM outbox WHERE status='pending' AND retryAt<=? ORDER BY CASE WHEN key LIKE 'attention/%' OR key LIKE 'prompt/%' THEN 0 WHEN key LIKE 'notice/final-pin/%' THEN 2 ELSE 1 END,id LIMIT 1`).get(Date.now());
+    const available = paused.length ? `status IN ('pending','deferred') AND (${OWNER_NOTICE_SQL} OR NOT EXISTS (
+      SELECT 1 FROM json_each(?) p WHERE p.value->>'topicId' IS outbox.topicId AND p.value->>'projectCwd' IS outbox.projectCwd
+        AND p.value->>'sourceThreadId' IS outbox.sourceThreadId
+    ))` : "status='pending'";
+    const row = this.db.prepare(`SELECT *,${OWNER_NOTICE_SQL} AS ownerNotice FROM outbox WHERE ${available} AND retryAt<=?
+      ORDER BY CASE WHEN key LIKE 'attention/%' OR key LIKE 'prompt/%' THEN 0 WHEN key LIKE 'notice/final-pin/%' THEN 2 ELSE 1 END,id LIMIT 1`)
+      .get(...(paused.length ? [JSON.stringify(paused)] : []), Date.now());
     if (!row) return undefined;
     return {
       id: Number(row.id), key: string(row.key), topicId: row.topicId === null ? null : Number(row.topicId), text: string(row.text),
@@ -808,10 +893,15 @@ export class State {
   }
   sending(id: number): void {
     this.db.prepare(`UPDATE outbox SET status='sending',messageId=CASE WHEN key IN (SELECT deliveryKey FROM widget_answers) THEN NULL ELSE messageId END
-      WHERE id=? AND status='pending'`).run(id);
+      WHERE id=? AND status IN ('pending','deferred')`).run(id);
   }
   saveRichPlan(id: number, parts: RichDeliveryPart[]): void {
     this.db.prepare("UPDATE outbox SET richPlan=? WHERE id=? AND status='sending'").run(JSON.stringify(parts), id);
+  }
+  pauseTextDelivery(id: number, parts: RichDeliveryPart[], nextPart: number, messageId: number | null): void {
+    // Freeze the actual chunk boundaries (including any entity fallback) together with the cursor.
+    this.db.prepare("UPDATE outbox SET richPlan=?,nextPart=?,messageId=?,status='pending' WHERE id=? AND status='sending'")
+      .run(JSON.stringify(parts), nextPart, messageId, id);
   }
   private queueFinalPin(row: Record<string, unknown> | undefined, messageId: number, pin: { ownerId: number; context: DeliveryContext }): void {
     if (!row || messageId < 1 || typeof row.topicId !== 'number' || typeof row.projectCwd !== 'string' || typeof row.sourceThreadId !== 'string' ||
@@ -875,7 +965,10 @@ export class State {
     this.db.prepare(`UPDATE outbox SET status='cancelled' WHERE topicId IS ? AND projectCwd IS ? AND sourceThreadId IS ? AND ${OWNER_NOTICE_SQL}=? AND status IN ('pending','blocked','deferred','held')`).run(context.topicId, context.projectCwd, context.sourceThreadId, context.ownerNotice ? 1 : 0);
   }
   cancelDelivery(id: number): void { this.db.prepare("UPDATE outbox SET status='cancelled' WHERE id=? AND status IN ('pending','blocked','deferred','sending')").run(id); }
-  pendingFinalCount(): number { return Number(this.db.prepare("SELECT count(*) AS n FROM outbox WHERE key LIKE 'final/%' AND status IN ('pending','blocked','deferred')").get()?.n ?? 0); }
+  pendingFinalCount(): number {
+    return Number(this.db.prepare(`SELECT (SELECT count(*) FROM pending_finals) +
+      (SELECT count(*) FROM outbox WHERE key LIKE 'final/%' AND status IN ('pending','blocked','deferred')) AS n`).get()?.n ?? 0);
+  }
   cancelPrompt(key: string): number | undefined {
     const id = this.promptMessage(key);
     this.db.prepare("UPDATE outbox SET status=CASE WHEN key IN (SELECT c.deliveryKey FROM approval_cards c JOIN approval_requests r ON r.identity=c.requestIdentity WHERE r.status='pending') THEN 'held' ELSE 'cancelled' END WHERE key=? AND status IN ('pending','held','sending')").run(key);
