@@ -107,6 +107,7 @@ test('unconfirmed permission writes are consumed and never automatically replaye
     const option = string((await open(f)).find(item => string(item.text).includes('Read Only'))!.callback_data);
     await f.bridge.update(action(f, 2, option)); await f.bridge.update(action(f, 3, option));
     assert.equal(writes, 1); assert.equal(f.state.uncertainCount(), 1);
+    assert.deepEqual(f.state.sessionDefaults(42), {});
     assert.match(string(edited(f).text), /It will not be retried automatically/u);
   } finally { f.close(); }
 });

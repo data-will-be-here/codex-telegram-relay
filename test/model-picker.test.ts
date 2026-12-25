@@ -122,6 +122,7 @@ test('an uncertain native settings write is never retried by a second click or a
     const bridge = new Bridge(f.bridge.config, f.state, f.codex, f.telegram);
     await bridge.discover(); await bridge.update(click(5, choice));
     assert.equal(f.codex.writes.length, 1);
+    assert.deepEqual(f.state.sessionDefaults(42), {});
     assert.match(string(f.telegram.calls.filter(c => c.method === 'editMessageText').at(-1)!.params.text), /could not be confirmed/u);
   } finally { f.close(); }
 });

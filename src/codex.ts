@@ -7,11 +7,11 @@ import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { AsyncQuestionReader, type AsyncQuestion } from './async-questions.js';
-import { permissionSignature, validPermissionSettings } from './permission-settings.js';
+import { permissionPatchApplied, permissionSignature, validPermissionSettings } from './permission-settings.js';
 import { captureClearSettingsSnapshot, clearStartSettings, equivalentClearSettings, ClearSettingsError, type ClearSettingsSnapshot } from './clear-settings.js';
 import { daemonVersion, readProxyVersion, relayVersion, type RuntimeInfo } from './runtime-info.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { array, object, string, type Codex, type Json, type RpcRequest, type Session, type UserInput, type ModelSettings, type PermissionPatch, type PermissionSnapshot } from './types.js';
+import { array, object, string, type Codex, type Json, type RpcRequest, type Session, type UserInput, type ModelSettings, type SessionDefaults, type PermissionPatch, type PermissionSnapshot } from './types.js';
 
 const MAX_DISCOVERED_SESSIONS = 64;
 const METADATA_READ_CONCURRENCY = 8;
@@ -54,6 +54,7 @@ export class CodexClient extends EventEmitter implements Codex {
     const selected = { cwd: settings.cwd, sandboxPolicy: settings.sandboxPolicy, approvalPolicy: settings.approvalPolicy,
       approvalsReviewer: settings.approvalsReviewer, activePermissionProfile: settings.activePermissionProfile,
       model: settings.model, modelProvider: settings.modelProvider,
+      reasoningEffort: settings.reasoningEffort ?? settings.effort ?? null, serviceTier: settings.serviceTier ?? null,
       runtimeWorkspaceRoots: settings.runtimeWorkspaceRoots ?? this.permissionSettings.get(threadId)?.settings.runtimeWorkspaceRoots };
     this.permissionSettings.set(threadId, { settings: structuredClone(selected), version: (this.permissionSettings.get(threadId)?.version ?? 0) + 1 });
   }
@@ -213,9 +214,15 @@ export class CodexClient extends EventEmitter implements Codex {
     if (this.closed || !settings) return false;
     try { return equivalentClearSettings(snapshot, settings); } catch { return false; }
   }
-  async createThread(cwd: string, marker: string, source?: 'clear', snapshot?: ClearSettingsSnapshot): Promise<Json> {
+  async createThread(cwd: string, marker: string, source?: 'clear', snapshot?: ClearSettingsSnapshot, defaults?: SessionDefaults): Promise<Json> {
     if (snapshot && source !== 'clear') throw new RpcError('Permission carryover is only supported for /clear.', false);
-    let overrides: Json = {};
+    if (source && defaults) throw new RpcError('Cannot mix /new defaults with /clear.', false);
+    const model = defaults?.model, profile = defaults?.permissions;
+    let overrides: Json = {
+      ...(model ? { model: model.model, serviceTier: model.serviceTier, allowProviderModelFallback: false,
+        ...(model.effort ? { config: { model_reasoning_effort: model.effort } } : {}) } : {}),
+      ...(profile ? { permissions: profile.permissions, approvalPolicy: profile.approvalPolicy, approvalsReviewer: profile.approvalsReviewer } : {}),
+    };
     if (snapshot) {
       try { overrides = clearStartSettings(snapshot, cwd); }
       catch (error) { throw new RpcError(error instanceof Error ? error.message : 'Invalid permission snapshot.', false); }
@@ -297,8 +304,20 @@ export class CodexClient extends EventEmitter implements Codex {
     throw new RpcError('The model catalog exceeded the pagination limit.', false);
   }
   async updateSettings(threadId: string, settings: ModelSettings): Promise<void> {
+    const previous = this.permissionSettings.get(threadId);
+    if (!previous) throw new RpcError('Current session settings are unavailable. Reconnect the relay.', false);
     await this.call('thread/settings/update', { threadId, model: settings.model,
       ...(settings.effort === undefined ? {} : { effort: settings.effort }), serviceTier: settings.serviceTier });
+    // Require the applied values from thread/settings/updated before persisting a selection.
+    const deadline = Date.now() + 2000;
+    do {
+      const current = this.permissionSettings.get(threadId);
+      if (current && current.version > previous.version && current.settings.model === settings.model &&
+          (!settings.effort || current.settings.reasoningEffort === settings.effort) &&
+          (current.settings.serviceTier ?? 'default') === settings.serviceTier) return;
+      await delay(20);
+    } while (Date.now() < deadline);
+    throw new RpcError('The applied model settings could not be confirmed.', true);
   }
   private async catalogPages(method: string, params: Json): Promise<Json[]> {
     const items: Json[] = []; const cursors = new Set<string>(); let cursor: string | undefined;
@@ -319,17 +338,21 @@ export class CodexClient extends EventEmitter implements Codex {
     return settings && validPermissionSettings(settings) ? structuredClone(settings) : undefined;
   }
   async permissionCatalog(threadId: string, cwd: string): Promise<PermissionSnapshot> {
+    const catalog = await this.creationPermissions(cwd, threadId);
+    const cached = this.permissionSettings.get(threadId)?.settings;
+    if (!cached || cached.cwd !== cwd || !validPermissionSettings(cached)) throw new RpcError('Current native session permissions are unavailable. Reconnect the relay.', false);
+    return { ...catalog, settings: structuredClone(cached) };
+  }
+  async creationPermissions(cwd: string, threadId?: string): Promise<PermissionSnapshot> {
     const results = await Promise.all([
       this.catalogPages('permissionProfile/list', { cwd }),
       this.call('configRequirements/read', {}, 8_000),
-      this.catalogPages('experimentalFeature/list', { threadId }),
+      this.catalogPages('experimentalFeature/list', threadId ? { threadId } : {}),
     ]);
     const requirements = object(results[1]);
     if (!('requirements' in requirements) || requirements.requirements !== null &&
         (typeof requirements.requirements !== 'object' || Array.isArray(requirements.requirements))) throw new RpcError('Native requirements could not be verified.', false);
-    const cached = this.permissionSettings.get(threadId)?.settings;
-    if (!cached || cached.cwd !== cwd || !validPermissionSettings(cached)) throw new RpcError('Current native session permissions are unavailable. Reconnect the relay.', false);
-    return { settings: structuredClone(cached), profiles: results[0], requirements: object(requirements.requirements),
+    return { settings: {}, profiles: results[0], requirements: object(requirements.requirements),
       autoReview: results[2].some(feature => feature.name === 'guardian_approval' && feature.enabled === true) };
   }
   async updatePermissions(threadId: string, patch: PermissionPatch, expected: string): Promise<void> {
@@ -353,12 +376,7 @@ export class CodexClient extends EventEmitter implements Codex {
     const deadline = Date.now() + 2_000;
     do {
       const current = this.permissionSettings.get(threadId);
-      if (current && current.version > before.version) {
-        const matches = (patch.permissions === undefined || object(current.settings.activePermissionProfile).id === patch.permissions) &&
-          (patch.approvalPolicy === undefined || current.settings.approvalPolicy === patch.approvalPolicy) &&
-          (patch.approvalsReviewer === undefined || current.settings.approvalsReviewer === patch.approvalsReviewer);
-        if (matches) return;
-      }
+      if (current && current.version > before.version && permissionPatchApplied(current.settings, patch)) return;
       await delay(20);
     } while (Date.now() < deadline);
     throw new RpcError('The permission update was acknowledged but its applied settings could not be confirmed.', true);
@@ -394,6 +412,10 @@ export class CodexClient extends EventEmitter implements Codex {
           error.message === `Codex rejected the request: thread ${threadId} is not materialized yet; thread/turns/list is unavailable before first user message`) throw new FirstMessageRequiredError();
       throw error;
     }
+  }
+  async recentTurnItems(threadId: string, turnId: string): Promise<Json[]> {
+    const result = object(await this.call('thread/items/list', { threadId, turnId, limit: 32, sortDirection: 'desc' }, 2500));
+    return array(result.data).map(object).filter(entry => entry.turnId === turnId).map(entry => object(entry.item)).reverse();
   }
   start(threadId: string, text: string | UserInput[]): Promise<unknown> {
     return this.call('turn/start', { threadId, input: typeof text === 'string' ? [{ type: 'text', text }] : text });

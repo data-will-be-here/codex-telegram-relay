@@ -261,7 +261,12 @@ test('native model catalog pagination and settings updates use exact fields with
       { cursor: 'second-page', response: { data: [{ model: 'model-two' }], nextCursor: null } },
     ] });
     assert.deepEqual((await c.models()).map(m => m.model), ['model-one', 'model-two']);
-    await c.updateSettings('a', { model: 'model-two', effort: 'future-depth', serviceTier: 'future-speed' });
+    const selection = { model: 'model-two', effort: 'future-depth', serviceTier: 'future-speed' };
+    await assert.rejects(c.updateSettings('a', selection), /unavailable/u);
+    await c.attach('a');
+    const before = (await c.call('test/records', {}) as unknown[]).length;
+    await c.updateSettings('a', selection);
+    assert.equal(c.permissionState('a')?.reasoningEffort, 'future-depth');
     assert.equal((await c.read('a')).model, 'model-two');
     const records = await c.call('test/records', {}) as { method: string; params: Json }[];
     assert.deepEqual(records.filter(r => r.method === 'model/list').map(r => r.params), [
@@ -270,7 +275,9 @@ test('native model catalog pagination and settings updates use exact fields with
     assert.deepEqual(records.filter(r => r.method === 'thread/settings/update').map(r => r.params), [
       { threadId: 'a', model: 'model-two', effort: 'future-depth', serviceTier: 'future-speed' },
     ]);
-    assert.ok(!records.some(r => ['turn/start', 'turn/steer', 'thread/start', 'thread/resume', 'config/value/write'].includes(r.method)));
+    assert.ok(!records.slice(before).some(r => ['turn/start', 'turn/steer', 'thread/start', 'thread/resume', 'config/value/write'].includes(r.method)));
+    await c.call('test/permissions', { acknowledgementOnly: true });
+    await assert.rejects(c.updateSettings('a', { ...selection, effort: 'high' }), /could not be confirmed/u);
     await c.call('test/models', { pages: [{ cursor: null, response: { data: [], nextCursor: 'loop' } },
       { cursor: 'loop', response: { data: [], nextCursor: 'loop' } }] });
     await assert.rejects(c.models(), /invalid model catalog cursor/u);

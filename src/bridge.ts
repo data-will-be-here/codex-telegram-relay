@@ -4,7 +4,7 @@ import { allowedSessionDirectory, type Config } from './config.js';
 import { FirstMessageRequiredError, isMissingThread, RpcError } from './codex.js';
 import { Drafts } from './drafts.js';
 import { commandHelp } from './commands.js';
-import { State, type ApprovalCard } from './state.js';
+import { State, FILE_TOO_LARGE, fileReviewError, type ApprovalCard } from './state.js';
 import { Topics } from './topics.js';
 import { TopicRenames } from './topic-renames.js';
 import { Attachments, AttachmentError } from './attachments.js';
@@ -24,11 +24,15 @@ import { formatLimits } from './limits.js';
 import { limitMeters } from './limits.js';
 import { Screens } from './screens.js';
 import { taskTitle } from './tasks.js';
-import { array, integer, object, string, displayName, type AgentOrigin, type Binding, type Codex, type Json, type Keyboard, type RpcRequest, type Telegram, type UserInput } from './types.js';
+import { MCP_APPROVAL_TITLE, MCP_ELICITATION, mcpReview, needsRailwayReview, type McpReview } from './mcp-approval.js';
+import { array, integer, object, string, displayName, type AgentOrigin, type Binding, type Codex, type Json, type RpcRequest, type Telegram, type UserInput } from './types.js';
 
 interface Prompt {
   widgets?: boolean;
+  mcp?: McpReview;
+  submittingMcp?: boolean;
   approval?: ApprovalCard;
+  missingDiff?: boolean;
   approvalMarkup?: Json;
   refreshAfter?: number;
   refreshAttempts?: number;
@@ -45,9 +49,15 @@ interface Prompt {
 }
 
 export function finalAnswer(turn: Json): string {
-  const messages = array(turn.items).map(object).filter(i => i.type === 'agentMessage');
+  const messages = array(turn.items).map(object).filter(i => i.type === 'agentMessage' && i.delivery !== 'async');
   return messages.filter(i => i.phase === 'final_answer').map(i => string(i.text)).join('\n\n') ||
     string(messages.filter(i => !i.phase).at(-1)?.text);
+}
+
+function isAsyncAnswer(item: Json): boolean {
+  const moderation = object(item.moderation);
+  return item.type === 'agentMessage' && item.delivery === 'async' && array(item.questions).length === 0 &&
+    !!string(item.id) && !!string(item.text).trim() && moderation.moderated !== true && object(moderation.display).mode !== 'hide';
 }
 
 export class Bridge {
@@ -113,6 +123,12 @@ export class Bridge {
   workNewSession(): Promise<void> { return this.newSessions.tick(); }
   workPermissionRestart(): Promise<void> { return this.agentRestart.tick(); }
   close(): void { this.closed = true; this.widgets.close(); this.newSessions.close(); this.agentRestart.close(); }
+  async expireMcpApprovalCards(): Promise<void> {
+    // A numeric app-server request ID can be reused after reconnect. A replay gets a new card.
+    const retired = this.state.retireMcpApprovalCards();
+    await Promise.all(retired.map(card => this.editMcpCard(card.key, card.topicId, card.text,
+      'Connection ended. Only a new request from Codex can be answered.')));
+  }
 
   private async permissionAgents(binding: Binding): Promise<PermissionAgent[]> {
     if (!this.codex.loaded) return [];
@@ -399,7 +415,9 @@ export class Bridge {
           this.state.rememberTask(activityThread, turnId, taskTitle(user ? [item] : array(turn.items)),
             (method === 'turn/started' || user) && finished == null);
         }
-        this.widgets.observe(this.state.turnBinding(this.state.binding(activityThread)!, turnId), method, params);
+        if (!(method.startsWith('item/') && item.type === 'agentMessage' && item.delivery === 'async')) {
+          this.widgets.observe(this.state.turnBinding(this.state.binding(activityThread)!, turnId), method, params);
+        }
       }
     }
     if (!['item/started', 'item/agentMessage/delta', 'item/completed', 'turn/completed'].includes(method)) return;
@@ -411,7 +429,7 @@ export class Bridge {
     const turnId = string(params.turnId);
     if (method === 'item/started') {
       const item = object(params.item);
-      if (item.type === 'agentMessage') this.drafts.begin(binding, turnId, string(item.id), string(item.phase), string(item.text));
+      if (item.type === 'agentMessage' && item.delivery !== 'async') this.drafts.begin(binding, turnId, string(item.id), string(item.phase), string(item.text));
     } else if (method === 'item/agentMessage/delta') {
       this.drafts.append(threadId, turnId, string(params.itemId), string(params.delta));
     } else if (method === 'item/completed') {
@@ -586,12 +604,23 @@ export class Bridge {
 
   async catchUp(binding: Binding): Promise<void> {
     const turns = await this.codex.turns(binding.threadId);
+    const active = turns.find(turn => turn.status === 'inProgress');
+    const observedSince = active && this.state.widgetCard(binding.threadId, string(active.id))?.createdAt;
     this.widgets.recover(binding, turns);
     const saved = this.state.binding(binding.threadId)?.lastTurn;
+    const reply = this.state.reply(binding.threadId);
+    const received = reply?.turnId === active?.id && reply ? this.state.inputReceivedAt(reply.inputId) : undefined;
+    const since = received ?? observedSince;
     const missed: Json[] = [];
     for (const turn of turns) {
       if (turn.id === saved) break;
       if (['completed', 'failed', 'interrupted'].includes(string(turn.status))) missed.push(turn);
+      if (turn === active && since !== undefined) {
+        const replies = array(turn.items).map(object).filter(item => typeof item.completedAtMs === 'number' && item.completedAtMs >= since);
+        if (replies.some(isAsyncAnswer) && await this.stillAllowed(binding, 1000)) {
+          this.enqueueAsyncAnswers(binding, string(turn.id), replies);
+        }
+      }
     }
     for (const turn of missed.reverse()) await this.complete(binding, turn);
   }
@@ -616,17 +645,30 @@ export class Bridge {
     if (method === 'serverRequest/resolved') {
       if (typeof params.requestId === 'string' || typeof params.requestId === 'number') this.state.resolveApproval(threadId, params.requestId);
       for (const prompt of [...this.prompts.values()]) {
-        if ((string(prompt.request.params.threadId) || prompt.binding.threadId) === threadId && prompt.request.id === params.requestId) await this.clearPrompt(prompt);
+        if (!prompt.submittingMcp && (string(prompt.request.params.threadId) || prompt.binding.threadId) === threadId &&
+            prompt.request.id === params.requestId) await this.clearPrompt(prompt);
       }
       return;
     }
-    if (method === 'item/started' && object(params.item).type === 'fileChange') {
-      if (!await this.requestRoute(threadId)) return;
-      const item = object(params.item);
+    const patch = method === 'item/fileChange/patchUpdated';
+    if (patch || method === 'item/started' && object(params.item).type === 'fileChange') {
+      const item = patch ? { id: params.itemId, changes: params.changes } : object(params.item);
+      const itemId = string(item.id), turnId = string(params.turnId);
+      if (!itemId || !await this.requestRoute(threadId)) return;
       const changes = array(item.changes);
-      if (changes.length && JSON.stringify(changes).length <= 18_000) {
+      if (turnId) {
+        if (!this.state.saveFileProposal(threadId, turnId, itemId, changes, undefined, patch)) return;
+        for (const prompt of [...this.prompts.values()]) {
+          const { request } = prompt;
+          if (request.method !== 'item/fileChange/requestApproval' || request.params.threadId !== threadId ||
+              request.params.turnId !== turnId || request.params.itemId !== itemId || !this.pending(prompt)) continue;
+          await this.clearPrompt(prompt);
+          if (!this.closed && this.codex.hasRequest(request.id)) await this.request(request);
+        }
+      } else if (!patch && !fileReviewError(changes)) {
+        // Legacy events have no turn ID. Keep them on this connection only.
         if (this.fileChanges.size >= 128) this.fileChanges.delete(this.fileChanges.keys().next().value!);
-        this.fileChanges.set(`${threadId}/${string(item.id)}`, changes);
+        this.fileChanges.set(`${threadId}/${itemId}`, changes);
       }
       return;
     }
@@ -637,6 +679,10 @@ export class Bridge {
     }
     if (method === 'item/completed') {
       const item = object(params.item);
+      if (item.type === 'agentMessage' && item.delivery === 'async') {
+        if (isAsyncAnswer(item) && await this.stillAllowed(binding, 1000)) this.enqueueAsyncAnswers(binding, string(params.turnId), [item]);
+        return;
+      }
       if (item.type === 'agentMessage' && ['commentary', 'partial_answer'].includes(string(item.phase)) && string(item.text).trim()) {
         const reply = this.state.reply(threadId);
         const matchingReply = reply && (!reply.turnId || reply.turnId === params.turnId);
@@ -657,6 +703,25 @@ export class Bridge {
     }
   }
 
+  private enqueueAsyncAnswers(binding: Binding, turnId: string, items: Json[]): boolean {
+    const current = this.state.binding(binding.threadId);
+    if (!turnId || this.closed || !this.attached.has(binding.threadId) || current?.topicId !== binding.topicId || current.cwd !== binding.cwd ||
+        this.state.topicOperation(binding.threadId) || this.config.ignoredThreadIds?.includes(binding.threadId)) return false;
+    const task = this.state.turnBinding(current, turnId);
+    const reply = this.state.reply(binding.threadId);
+    const received = reply?.turnId === turnId ? this.state.inputReceivedAt(reply.inputId) : undefined;
+    let hasAnswer = false;
+    for (const item of items.filter(isAsyncAnswer)) {
+      const key = `attention/async-answer/${binding.threadId}/${turnId}/${string(item.id)}`;
+      this.state.enqueue(key, binding.topicId, string(item.text), null, binding.cwd, binding.threadId, displayName(task));
+      hasAnswer = true;
+      if (reply && received !== undefined && typeof item.completedAtMs === 'number' && item.completedAtMs >= received) {
+        this.state.clearReply(binding.threadId, reply.inputId);
+      }
+    }
+    return hasAnswer;
+  }
+
   private async complete(binding: Binding, turn: Json, recovery?: { baseline: string | null; advance: boolean }): Promise<void> {
     const turnId = string(turn.id);
     if (!turnId) return;
@@ -667,10 +732,12 @@ export class Bridge {
     this.state.rememberTask(binding.threadId, turnId, taskTitle(array(turn.items)));
     binding = this.state.turnBinding(binding, turnId);
     let text = finalAnswer(turn) || this.finals.get(`${binding.threadId}/${turnId}`) || '';
+    let items = array(turn.items).map(object);
     if (!text) {
       const snapshot = (await this.codex.turns(binding.threadId, recovery ? 3000 : undefined)).find(t => t.id === turnId);
       if (snapshot) {
         text = finalAnswer(snapshot);
+        items = [...items, ...array(snapshot.items).map(object)];
         this.state.rememberTask(binding.threadId, turnId, taskTitle(array(snapshot.items)));
         binding = this.state.turnBinding(binding, turnId);
       }
@@ -681,15 +748,17 @@ export class Bridge {
     const header = status === 'completed' ? '✅ Turn finished' : status === 'interrupted' ? '⏹ Turn interrupted' : '❌ Turn failed';
     const error = string(object(turn.error).message);
     const key = `final/${binding.threadId}/${turnId}`; const exists = this.state.deliveryExists(key);
-    const body = `${header}\n\n${text || error || 'See the terminal for details.'}`;
+    const hasAsyncAnswer = !exists && this.enqueueAsyncAnswers(binding, turnId, items);
+    const detail = text || error || (hasAsyncAnswer && status === 'completed' ? '' : 'See the terminal for details.');
+    const body = detail ? `${header}\n\n${detail}` : header;
     let widget = false;
     const progress = this.widgets.widgetTurn(binding.threadId, turnId);
-    if (!exists && progress) {
+    if (!exists && progress && detail) {
       const token = randomBytes(16).toString('hex');
       const result = { ...progress, kind: 'result' as const, snapshot: { ...progress.snapshot, status: status === 'completed' ? 'done' as const : status as 'failed' | 'interrupted',
         finishedAt: progress.snapshot.finishedAt ?? (typeof turn.completedAt === 'number' ? turn.completedAt * 1000 : Date.now()),
-        updatedAt: Date.now(), progressText: (text || error || 'See the terminal for details.').slice(0, 40_000), plan: null, activities: [] } };
-      widget = this.state.enqueueWidgetAnswer(key, binding, body, token, resultParts({ ...result, binding }, text || error || 'See the terminal for details.', token));
+        updatedAt: Date.now(), progressText: detail.slice(0, 40_000), plan: null, activities: [] } };
+      widget = this.state.enqueueWidgetAnswer(key, binding, body, token, resultParts({ ...result, binding }, detail, token));
     }
     if (!widget) this.state.enqueue(key, binding.topicId, body, null, binding.cwd, binding.threadId, displayName(binding));
     if (!exists && recovery?.advance !== false) this.state.baselineIfCurrent(binding.threadId, turnId, previous);
@@ -700,16 +769,44 @@ export class Bridge {
     await this.clearTurnPrompts(binding.threadId, turnId);
   }
 
-  async request(request: RpcRequest): Promise<void> {
+  private async fileReview(request: RpcRequest): Promise<{ changes?: unknown[]; reason?: string }> {
+    const thread = string(request.params.threadId), turn = string(request.params.turnId), item = string(request.params.itemId);
+    const identity = approvalIdentity(request);
+    const direct = array(request.params.changes);
+    const legacy = this.fileChanges.get(`${thread}/${item}`);
+    this.fileChanges.delete(`${thread}/${item}`);
+    const supplied = direct.length ? direct : legacy;
+    if (!turn || !item) {
+      if (!supplied) return {};
+      const reason = fileReviewError(supplied);
+      return reason ? { reason } : { changes: supplied };
+    }
+    if (supplied) this.state.saveFileProposal(thread, turn, item, supplied, identity);
+    const saved = this.state.fileProposal(thread, turn, item, identity);
+    if (saved.changes || saved.reason === FILE_TOO_LARGE) return saved;
+    try {
+      const items = await (this.codex.recentTurnItems?.(thread, turn) ??
+        this.codex.turns(thread, 2500).then(turns => array(turns.find(t => t.id === turn && t.status === 'inProgress')?.items).map(object)));
+      const matches = items.filter(i => i.type === 'fileChange' && i.id === item);
+      if (matches.length === 1 && this.codex.hasRequest(request.id)) {
+        this.state.saveFileProposal(thread, turn, item, array(matches[0]!.changes), identity);
+        return this.state.fileProposal(thread, turn, item, identity);
+      }
+    } catch { return { reason: 'Could not read the proposal from Codex.' }; }
+    return saved;
+  }
+
+  async request(request: RpcRequest, retryFile = false): Promise<void> {
     const route = await this.requestRoute(string(request.params.threadId));
     if (!route) return;
     const { binding, agent } = route;
-    const existing = [...this.prompts.values()].find(p => p.request.id === request.id);
+    let existing = [...this.prompts.values()].find(p => p.request.id === request.id);
     if (existing) {
-      if (approvalIdentity(existing.request) === approvalIdentity(request)) return;
-      await this.clearPrompt(existing);
+      if (approvalIdentity(existing.request) === approvalIdentity(request)) {
+        if (!retryFile || !existing.missingDiff) return;
+      } else { await this.clearPrompt(existing); existing = undefined; }
     }
-    if (agent && !request.method.endsWith('/requestApproval')) {
+    if (agent && request.method !== MCP_ELICITATION && !request.method.endsWith('/requestApproval')) {
       this.attention(binding, request, `A subagent needs input in Codex. Check agent ${agent.threadId} in the terminal.`); return;
     }
     const activeCard = this.state.widgetCard(binding.threadId, string(request.params.turnId)) ??
@@ -718,6 +815,30 @@ export class Bridge {
       widgets: (activeCard?.view ?? this.state.viewMode()) === 'widgets',
       token: randomBytes(16).toString('hex'), request, binding, options: new Map(), questions: [], answers: Object.create(null) as Record<string, { answers: string[] }>, index: 0, freeText: false,
     };
+    if (request.method === MCP_ELICITATION) {
+      const threadId = string(request.params.threadId);
+      const turnId = string(request.params.turnId);
+      let items: Json[] = [];
+      if (turnId && needsRailwayReview(request.params)) {
+        try {
+          items = await (this.codex.recentTurnItems?.(threadId, turnId) ??
+            this.codex.turns(threadId, 2500).then(turns => array(turns.find(turn => turn.id === turnId)?.items).map(object)));
+        } catch { /* The deployment card stays read-only when the preview cannot be verified. */ }
+      }
+      const current = this.state.binding(binding.threadId);
+      if (this.closed || !this.codex.hasRequest(request.id) || current?.topicId !== binding.topicId || current.cwd !== binding.cwd) return;
+      prompt.mcp = mcpReview(request.params, items);
+      if (prompt.mcp.supported) {
+        if (prompt.mcp.allow) prompt.options.set('a', { action: 'accept', content: {} });
+        prompt.options.set('d', { action: 'decline', content: null });
+        prompt.options.set('c', { action: 'cancel', content: null });
+      }
+      const card = prompt.mcp.text + (agent ? `\n\nAgent: ${agent.threadId}` : '');
+      prompt.mcp.text = card;
+      await this.registerApproval(prompt, card, key => this.screens.enqueue(key, binding.topicId, card, this.approvalKeyboard(prompt),
+        { kind: 'approval', title: MCP_APPROVAL_TITLE, widgets: false }));
+      return;
+    }
     if (request.method === 'item/tool/requestUserInput') {
       prompt.questions = array(request.params.questions).map(object);
       if (prompt.questions.length === 0 || prompt.questions.length > 10 ||
@@ -738,9 +859,30 @@ export class Bridge {
     }
     const detailsParams = { ...request.params };
     if (request.method === 'item/fileChange/requestApproval') {
-      const changes = array(request.params.changes).length ? array(request.params.changes) : this.fileChanges.get(`${string(request.params.threadId)}/${string(request.params.itemId)}`);
-      if (!changes?.length) { this.attention(binding, request, 'Review this file change in the terminal: its complete proposed diff is not available to the relay.'); return; }
-      detailsParams.proposedChanges = changes;
+      if (!this.codex.hasRequest(request.id)) {
+        this.attention(binding, request, 'The file request is no longer live. Use /approvals to check current requests.'); return;
+      }
+      const proposal = await this.fileReview(request);
+      if (this.closed || !this.codex.hasRequest(request.id) || !await this.promptAllowed(prompt) || !this.codex.hasRequest(request.id)) return;
+      if (existing && this.prompts.get(existing.token) !== existing) return;
+      if (!proposal.changes) {
+        if (existing?.missingDiff) { await this.recoverApproval(existing); return; }
+        prompt.missingDiff = true;
+        const reason = proposal.reason ?? 'No matching file change was found for this turn.';
+        const origin = agent ? `Agent ${agent.name} · ${agent.threadId}\n` : '';
+        const note = origin + `The complete proposed diff is not available. ${reason} Use /approvals to check again. Allow is disabled.`;
+        const decisions = request.params.availableDecisions;
+        if (!Array.isArray(decisions) || decisions.includes('decline')) prompt.options.set('d', { decision: 'decline' });
+        if (array(decisions).includes('cancel')) prompt.options.set('c', { decision: 'cancel' });
+        await this.registerApproval(prompt, note, key => this.state.enqueue(key, binding.topicId,
+          note + (prompt.options.size ? '' : ' Use /stop to interrupt this turn.'), this.approvalKeyboard(prompt)));
+        return;
+      }
+      if (existing?.missingDiff) {
+        await this.clearPrompt(existing);
+        if (!this.codex.hasRequest(request.id) || !await this.promptAllowed(prompt) || !this.codex.hasRequest(request.id)) return;
+      }
+      detailsParams.proposedChanges = proposal.changes;
     }
     const card = approvalMessage(request.method, detailsParams, agent);
     if (request.method === 'item/permissions/requestApproval') {
@@ -754,22 +896,38 @@ export class Bridge {
       if (advertised && decisions.includes('cancel')) prompt.options.set('c', { decision: 'cancel' });
     }
     if (!prompt.options.size) { this.attention(binding, request, 'Approval choices are unsupported. Use the terminal.'); return; }
-    const keyboard: Keyboard = { inline_keyboard: [[...prompt.options.keys()].map(code => ({ text: code === 'a' ? 'Allow once' : code === 'c' ? 'Cancel turn' : 'Decline', callback_data: `r:${prompt.token}:${code}` }))] };
-    const identity = approvalIdentity(request);
-    prompt.approval = this.state.approvalCard(approvalCardIdentity(identity, binding, card), identity, string(request.params.threadId), string(request.params.turnId), request.id, prompt.token);
+    const overview = approvalOverview(request.method, detailsParams, binding.cwd, agent);
+    await this.registerApproval(prompt, card, key => this.screens.enqueue(key, binding.topicId,
+      overview ?? approvalDisplayMessage(request.method, detailsParams, agent), this.approvalKeyboard(prompt),
+      { kind: 'approval', title: overview?.split('\n')[0] ?? (request.method === 'item/commandExecution/requestApproval' ? 'Command approval' : 'Approval review'),
+        markdown: true, fullText: overview ? approvalDetailsMessage(request.method, detailsParams, agent) : card, details: !!overview || prompt.widgets === true, widgets: prompt.widgets }));
+  }
+
+  private approvalKeyboard(prompt: Prompt, token = prompt.token): Json {
+    const rows = [...prompt.options.keys()].map(code => ({
+      text: code === 'a' ? 'Allow once' : code === 'c' ? prompt.mcp ? 'Cancel request' : 'Cancel turn' : 'Decline',
+      callback_data: `r:${token}:${code}`,
+    }));
+    return { inline_keyboard: rows.length ? [rows] : [] };
+  }
+
+  private async registerApproval(prompt: Prompt, card: string, enqueue: (key: string) => void): Promise<void> {
+    const { request, binding } = prompt;
+    const identity = (prompt.mcp ? 'mcp/' : '') + approvalIdentity(request);
+    const cardIdentity = approvalCardIdentity(prompt.mcp ? `${identity}/${this.generation}` : identity, binding, card);
+    prompt.approval = this.state.approvalCard(cardIdentity, identity, string(request.params.threadId), string(request.params.turnId), request.id, prompt.token);
     if (prompt.approval.status !== 'pending') {
-      if (prompt.approval.status === 'consumed') this.attention(binding, request, 'A decision was already submitted for this approval. Check its outcome in Codex; it will not be submitted again.');
+      if (prompt.mcp) this.attention(binding, request, 'A previous decision was recorded for this MCP request. Check the tool result or use /stop if the turn is still waiting.');
+      else if (prompt.approval.status === 'consumed') this.attention(binding, request, 'A decision was already submitted for this approval. Check its outcome in Codex; it will not be submitted again.');
+      if (prompt.mcp) this.prompts.set(prompt.token, prompt);
       return;
     }
     this.prompts.set(prompt.token, prompt);
     const key = this.promptKey(prompt);
-    const markup = keyboard as unknown as Json;
+    const markup = this.approvalKeyboard(prompt);
     prompt.approvalMarkup = markup;
     const receipt = this.state.approvalReceipt(key);
-    const overview = approvalOverview(request.method, detailsParams, binding.cwd, agent);
-    if (!receipt) this.screens.enqueue(key, binding.topicId, overview ?? approvalDisplayMessage(request.method, detailsParams, agent), markup,
-      { kind: 'approval', title: overview?.split('\n')[0] ?? (request.method === 'item/commandExecution/requestApproval' ? 'Command approval' : 'Approval review'),
-        markdown: true, fullText: overview ? approvalDetailsMessage(request.method, detailsParams, agent) : card, details: !!overview || prompt.widgets === true, widgets: prompt.widgets });
+    if (!receipt) enqueue(key);
     prompt.approvalMarkup = this.screens.markup(key, markup)!;
     if (receipt?.status === 'pending' || receipt?.status === 'held') this.state.approvalMarkup(key, prompt.approvalMarkup, prompt.token);
     else if (receipt) await this.refreshApproval(prompt);
@@ -918,7 +1076,7 @@ export class Bridge {
       if (error instanceof AttachmentError) { this.state.finish(id, 'rejected'); this.notice(topic, error.message); return; }
       if (error instanceof RpcError && !error.uncertain) { this.state.finish(id, 'rejected'); this.notice(topic, error.message + '\nNo instruction was accepted. You can retry after resolving this issue.'); return; }
       this.state.finish(id, 'uncertain');
-      this.notice(topic, '⚠️ Delivery could not be confirmed. Check the terminal before sending the same instruction again.');
+      this.notice(topic, '⚠️ Delivery could not be confirmed. Do not resend yet. After reconnection, check this topic for replies and use /approvals or /questions to check for pending requests. These checks cannot confirm delivery.');
       throw error;
     } finally { this.state.advance(id); }
     if (acceptedInput) await this.reactToInput(message);
@@ -943,9 +1101,24 @@ export class Bridge {
     if (!text) return;
     if (/^\/approvals(?:\s|$)/u.test(text)) {
       if (text !== '/approvals' || topicId === null) { this.notice(topicId, 'Send /approvals without arguments inside a session topic.'); return; }
-      const pending = [...this.prompts.values()].filter(p => p.approval && p.binding.topicId === topicId && this.pending(p));
-      if (!pending.length) this.notice(topicId, 'No live approvals are available in this topic. A decision already submitted will not be submitted again.');
-      for (const prompt of pending) await this.recoverApproval(prompt);
+      const pending = [...this.prompts.values()].filter(p => p.approval && (p.options.size || p.missingDiff) && p.binding.topicId === topicId && this.pending(p));
+      if (!pending.length) {
+        const binding = this.state.topic(topicId);
+        if (binding) {
+          try {
+            const thread = await this.codex.read(binding.threadId, 2500);
+            if (this.allowed(string(thread.cwd), binding.threadId) && this.state.topic(topicId)?.threadId === binding.threadId &&
+                array(object(thread.status).activeFlags).includes('waitingOnApproval')) {
+              this.notice(topicId, 'Codex is waiting for approval, but no live request is available here. Retry /approvals after reconnection or use /stop to interrupt the turn. No decision was sent.'); return;
+            }
+          } catch { this.notice(topicId, 'Cannot verify approvals with Codex. Retry /approvals after reconnection.'); return; }
+        }
+        this.notice(topicId, 'No live approvals are available in this topic. A decision already submitted will not be submitted again.');
+      }
+      for (const prompt of pending) {
+        if (prompt.missingDiff && await this.promptAllowed(prompt) && this.pending(prompt)) await this.request(prompt.request, true);
+        else await this.recoverApproval(prompt);
+      }
       return;
     }
     if (/^\/(start|help)(?:\s|$)/u.test(text)) {
@@ -978,7 +1151,7 @@ export class Bridge {
     if (text === '/sessions') {
       this.screen(topicId, 'Sessions', this.state.bindings().map(b => `${b.title}\n${b.threadId}\nSaved topic: #${b.topicId}${this.config.ignoredThreadIds?.includes(b.threadId) ? ' (ignored)' : this.state.archivedSession(b.threadId) ? ' (closed)' : this.attached.has(b.threadId) ? ' (connected)' : ' (not attached; saved binding only)'}`).join('\n\n') || 'No sessions attached. Open Codex in an eligible project and send its first prompt.'); return;
     }
-    if (text === '/status') { const runtime = this.codex.runtimeInfo?.(); this.screens.enqueue(`attention/status/${randomUUID()}`, topicId, `Connected sessions: ${this.attached.size}\nRelay: ${runtime?.relayVersion ?? 'unknown'}\nProxy: ${runtime?.proxyVersion ?? 'unknown'}\nDaemon: ${runtime?.daemonVersion ?? 'unknown'}\nAPI: ${runtime?.compatibility ?? 'unknown'}\nSession discovery: ${this.config.sessionScope === 'all' ? 'automatic (all projects)' : 'selected projects'}\nView for all topics: ${this.state.viewMode() === 'widgets' ? 'Widgets · experimental' : 'Classic'}\nMessage mode: ${this.state.messageMode()}\nLive previews: ${this.state.streamingEnabled() ? 'on' : 'off'}\nPending final answers: ${this.state.pendingFinalCount()}\nUncertain deliveries: ${this.state.uncertainCount()}\nTopics awaiting recovery: ${this.state.topicOperations().length}\nPermissions: inherited from Codex; /permissions explicitly changes this session’s settings.\nChecked: ${new Date().toISOString()}`, null, { kind: 'info', title: 'Relay status' }, true); return; }
+    if (text === '/status') { const runtime = this.codex.runtimeInfo?.(); this.screens.enqueue(`attention/status/${randomUUID()}`, topicId, `Connected sessions: ${this.attached.size}\nRelay: ${runtime?.relayVersion ?? 'unknown'}\nProxy: ${runtime?.proxyVersion ?? 'unknown'}\nDaemon: ${runtime?.daemonVersion ?? 'unknown'}\nAPI: ${runtime?.compatibility ?? 'unknown'}\nSession discovery: ${this.config.sessionScope === 'all' ? 'automatic (all projects)' : 'selected projects'}\nView for all topics: ${this.state.viewMode() === 'widgets' ? 'Widgets · experimental' : 'Classic'}\nMessage mode: ${this.state.messageMode()}\nLive previews: ${this.state.streamingEnabled() ? 'on' : 'off'}\nPending final answers: ${this.state.pendingFinalCount()}\nUncertain deliveries: ${this.state.uncertainCount()}\nTopics awaiting recovery: ${this.state.topicOperations().length}\nConfirmed /model and /permissions selections apply to this session and future /new conversations.\nChecked: ${new Date().toISOString()}`, null, { kind: 'info', title: 'Relay status' }, true); return; }
     if (/^\/stream(?:\s|$)/u.test(text)) {
       const [, mode, extra] = text.split(/\s+/u);
       if (extra || mode !== undefined && mode !== 'on' && mode !== 'off') { this.notice(topicId, 'Use /stream on or /stream off.'); return; }
@@ -1034,7 +1207,7 @@ export class Bridge {
       const mode = text.split(/\s+/u)[1];
       if (mode !== undefined && mode !== 'all' && mode !== 'compact') { this.notice(topicId, 'Use /mode all or /mode compact.'); return; }
       if (mode) this.state.setMessageMode(mode);
-      this.screen(topicId, 'Message mode', `Message mode for all sessions: ${this.state.messageMode()}.\n/mode all — every assistant message, without tool/system output\n/mode compact — first reply to Telegram input and final answer\nChanges apply immediately to future messages.`); return;
+      this.screen(topicId, 'Message mode', `Message mode for all sessions: ${this.state.messageMode()}.\n/mode all — every assistant message, without tool/system output\n/mode compact — first reply to Telegram input, separate replies during work, and the final answer\nChanges apply immediately to future messages.`); return;
     }
     if (text === '/questions') {
       let count = 0;
@@ -1078,8 +1251,7 @@ export class Bridge {
     if (text.startsWith('/')) { this.notice(topicId, 'Unknown command. Use /help; /model changes this session’s model settings.'); return; }
     const prompt = text;
     if (!prompt || prompt.length > 16_000) { this.notice(topicId, 'Send a text instruction of at most 16000 characters.'); return; }
-    await this.sendInput(binding, inputId, prompt);
-    return true;
+    return this.sendInput(binding, inputId, prompt);
   }
 
   private async answerCallback(callback: Json, message: Json, topicId: number | null): Promise<void> {
@@ -1167,6 +1339,7 @@ export class Bridge {
     const focused = pending.filter(p => p.freeText);
     const question = focused.length === 1 ? focused[0] : pending.length === 1 ? pending[0] : undefined;
     if (pending.length && !question) throw new AttachmentError('Several questions are pending. Choose “Type an answer” on the intended question before attaching a file. No attachment was downloaded.');
+    if (!question && this.mcpBlocksInput(binding)) return false;
     let inputs: UserInput[];
     try { inputs = await new Attachments(this.state.home, this.telegram).prepare(message); }
     catch (error) {
@@ -1178,15 +1351,15 @@ export class Bridge {
       const text = [caption, ...inputs.map(i => i.type === 'text' ? i.text : `Image file available for inspection: ${JSON.stringify(i.path)}`)].filter(Boolean).join('\n\n');
       return this.answer(question, text, inputId, inputs.filter(i => i.type === 'localImage'));
     }
-    await this.sendInput(binding, inputId, [{ type: 'text', text: caption || 'Please inspect the attached file.' }, ...inputs]);
-    return true;
+    return this.sendInput(binding, inputId, [{ type: 'text', text: caption || 'Please inspect the attached file.' }, ...inputs]);
   }
 
-  private async callback(callback: Json, _message: Json, topicId: number | null, inputId: number): Promise<void> {
+  private async callback(callback: Json, message: Json, topicId: number | null, inputId: number): Promise<void> {
     const data = string(callback.data);
     const match = /^r:([a-f0-9]{32}):([a-z0-9]+)$/u.exec(data);
     const prompt = match ? this.prompts.get(match[1]!) : undefined;
-    if (!prompt || prompt.binding.topicId !== topicId || !this.attached.has(prompt.binding.threadId) || !this.pending(prompt)) {
+    if (!prompt || prompt.binding.topicId !== topicId || !this.attached.has(prompt.binding.threadId) || !this.pending(prompt) ||
+        prompt.mcp && (!integer(message.message_id) || integer(message.message_id) !== this.state.promptMessage(this.promptKey(prompt)))) {
       await this.telegram.call('answerCallbackQuery', { callback_query_id: callback.id, text: 'This request is closed or belongs to another topic.' }); return;
     }
     if (!await this.asyncStillPending(prompt)) { await this.clearPrompt(prompt); await this.telegram.call('answerCallbackQuery', { callback_query_id: callback.id, text: 'This question is closed or cannot currently be verified. Check Codex.' }); return; }
@@ -1207,6 +1380,19 @@ export class Bridge {
     if (!result) return;
     // Consume before writing the response; a duplicated click cannot repeat a decision.
     if (prompt.approval && !this.state.consumeApproval(prompt.approval.identity)) { await this.clearPrompt(prompt); return; }
+    if (prompt.mcp) {
+      prompt.submittingMcp = true;
+      let outcome = 'Response unconfirmed. Check the tool result before retrying.';
+      try {
+        const respond = () => this.codex.respond(prompt.request.id, result);
+        if (prompt.request.params.threadId === prompt.binding.threadId) {
+          await this.awaitAssistant(prompt.binding.threadId, inputId, string(prompt.request.params.turnId) || null, respond);
+        } else await respond();
+        outcome = code === 'a' ? 'Approved once. Response sent to Codex.' :
+          code === 'd' ? 'Declined. Response sent to Codex.' : 'Request cancelled. Response sent to Codex.';
+      } finally { await this.clearPrompt(prompt, outcome); }
+      return;
+    }
     await this.clearPrompt(prompt);
     if (string(prompt.request.params.threadId) !== prompt.binding.threadId) await this.codex.respond(prompt.request.id, result);
     else await this.awaitAssistant(prompt.binding.threadId, inputId, string(prompt.request.params.turnId) || null,
@@ -1248,7 +1434,10 @@ export class Bridge {
         if (!this.state.beginAsyncAnswer(prompt.binding.threadId, prompt.asyncCallId)) return false;
         const text = prompt.questions.map(q => `Question: ${string(q.question)}\nAnswer: ${prompt.answers[string(q.id)]!.answers.join(', ')}`).join('\n\n');
         try {
-          await this.sendInput(prompt.binding, inputId, images.length ? [{ type: 'text', text }, ...images] : text);
+          if (!await this.sendInput(prompt.binding, inputId, images.length ? [{ type: 'text', text }, ...images] : text)) {
+            this.state.finishAsyncAnswer(prompt.binding.threadId, prompt.asyncCallId, 'rejected');
+            return false;
+          }
           this.state.finishAsyncAnswer(prompt.binding.threadId, prompt.asyncCallId, 'accepted');
           if (saved) this.state.clearQuestionAnswers(saved.key);
           await this.clearPrompt(prompt);
@@ -1335,12 +1524,25 @@ export class Bridge {
     // Never replay a completed/uncertain native write automatically; require a fresh last answer.
     prompt.index = missing >= 0 ? missing : prompt.questions.length - 1;
   }
+  private mcpBlocksInput(binding: Binding): boolean {
+    const pending = [...this.prompts.values()].filter(prompt => prompt.mcp && prompt.binding.threadId === binding.threadId &&
+      prompt.binding.topicId === binding.topicId && this.codex.hasRequest(prompt.request.id));
+    if (!pending.length) return false;
+    const actionable = pending.find(prompt => prompt.options.size && this.pending(prompt));
+    const prompt = actionable ?? pending[0]!;
+    const advice = actionable ? 'Choose a decision on its card or use /stop.' : 'See the request above or use /stop.';
+    this.state.enqueue(`attention/mcp-wait/${prompt.approval!.identity}`, binding.topicId,
+      `Codex is waiting on an MCP request. Your message was not forwarded. ${advice}`);
+    return true;
+  }
+
   private async sendInput(binding: Binding, inputId: number, prompt: string | UserInput[], requireIdle = false,
-    expected?: { signature: string; anchorTurnId: string | null }): Promise<void> {
+    expected?: { signature: string; anchorTurnId: string | null }): Promise<boolean> {
     const current = (): boolean => !this.closed && !this.closingSessions.has(binding.threadId) && !this.state.archivedSession(binding.threadId) && !this.state.resettingTopic(binding.topicId) &&
       this.state.binding(binding.threadId)?.topicId === binding.topicId && this.state.binding(binding.threadId)?.cwd === binding.cwd &&
       !this.config.ignoredThreadIds?.includes(binding.threadId);
     if (!current()) throw new RpcError('This topic is switching conversations. Wait for completion; no instruction was sent.', false);
+    if (!requireIdle && this.mcpBlocksInput(binding)) return false;
     const thread = await this.codex.read(binding.threadId);
     if (!this.allowed(string(thread.cwd), binding.threadId)) throw new RpcError('Native session moved outside configured roots.', false);
     if (!current() || thread.cwd !== binding.cwd) throw new RpcError('Native session or topic changed. No instruction was sent.', false);
@@ -1350,9 +1552,10 @@ export class Bridge {
       const turn = (await this.codex.turns(binding.threadId)).find(t => t.status === 'inProgress');
       if (!current()) throw new RpcError('The topic changed. No instruction was sent.', false);
       if (!string(turn?.id)) throw new RpcError('The active turn could not be identified safely. Check Codex before retrying.', false);
+      if (this.mcpBlocksInput(binding)) return false;
       await this.awaitAssistant(binding.threadId, inputId, string(turn?.id), () => this.codex.steer(binding.threadId, string(turn?.id), prompt),
         taskTitle(array(turn?.items)) ?? taskTitle([{ type: 'userMessage', content: typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt }]));
-      return;
+      return true;
     }
     if (status === 'systemError' && !requireIdle) {
       // Codex can retain the previous turn's failure status until the next user turn.
@@ -1377,9 +1580,11 @@ export class Bridge {
         throw new RpcError('The root turn or permissions changed before dispatch. No replacement instruction was sent.', false);
       }
     }
+    if (!requireIdle && this.mcpBlocksInput(binding)) return false;
     await this.awaitAssistant(binding.threadId, inputId, null, () => this.codex.start(binding.threadId, prompt),
       requireIdle ? binding.taskName || binding.sessionName || 'Agent handoff' :
         taskTitle([{ type: 'userMessage', content: typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt }]));
+    return true;
   }
   private async awaitAssistant(threadId: string, inputId: number, turnId: string | null, write: () => Promise<unknown>, task?: string): Promise<void> {
     const binding = this.state.binding(threadId);
@@ -1398,11 +1603,16 @@ export class Bridge {
     } catch (error) { this.state.clearReply(threadId, inputId); throw error; }
   }
   private promptKey(prompt: Prompt): string { return prompt.approval?.deliveryKey ?? `prompt/${this.generation}/${prompt.token}/${prompt.index}`; }
-  private async clearPrompt(prompt: Prompt): Promise<void> {
+  private async clearPrompt(prompt: Prompt, outcome = 'Request closed in Codex.'): Promise<void> {
     this.prompts.delete(prompt.token);
     const key = this.promptKey(prompt);
     if (prompt.approval && this.state.approvalPending(prompt.approval.identity) && !this.state.ownsApprovalCard(key, prompt.token)) return;
     const messageId = this.state.cancelPrompt(key);
+    if (prompt.mcp) {
+      this.state.finishMcpApprovalCard(key, prompt.token);
+      if (messageId) await this.editMcpCard(key, prompt.binding.topicId, prompt.mcp.text, outcome);
+      return;
+    }
     if (messageId) {
       try {
         if (!await this.screens.close(key, prompt.approval ? 'Review closed' : 'Question closed'))
@@ -1413,6 +1623,13 @@ export class Bridge {
       finally { if (prompt.approval && !this.state.ownsApprovalCard(key, prompt.token)) this.state.invalidateApprovalMarkup(key); }
     }
   }
+  private async editMcpCard(key: string, topicId: number, card: string, outcome: string): Promise<void> {
+    try {
+      await this.screens.edit(key, topicId, outcome + '\n\n' + card.replace('\n\nWaiting for your decision.', ''),
+        { inline_keyboard: [] }, { kind: 'approval', title: MCP_APPROVAL_TITLE, widgets: false });
+    } catch { /* The decision capability was already retired. */ }
+    this.state.invalidateApprovalMarkup(key);
+  }
   private async retireTopicPrompts(threadId: string): Promise<void> {
     // A parent resume cannot replay child requests whose old destination controls were retired.
     for (const [id, rootId] of this.agentSubscriptions) if (rootId === threadId) this.agentSubscriptions.delete(id);
@@ -1421,11 +1638,12 @@ export class Bridge {
 
   private async clearTurnPrompts(threadId: string, turnId: string): Promise<void> {
     if (!threadId || !turnId) return;
+    for (const key of this.fileChanges.keys()) if (key.startsWith(threadId + '/')) this.fileChanges.delete(key);
     this.state.resolveApprovalTurn(threadId, turnId);
     for (const prompt of [...this.prompts.values()]) {
       if (prompt.asyncCallId && prompt.binding.threadId === threadId && prompt.request.params.turnId === turnId &&
           this.state.turnStop(threadId, turnId)?.status === 'completed') { await this.clearPrompt(prompt); continue; }
-      if (!prompt.asyncCallId && (string(prompt.request.params.threadId) || prompt.binding.threadId) === threadId &&
+      if (!prompt.asyncCallId && !prompt.submittingMcp && (string(prompt.request.params.threadId) || prompt.binding.threadId) === threadId &&
           (!prompt.request.params.turnId || prompt.request.params.turnId === turnId)) await this.clearPrompt(prompt);
     }
   }
@@ -1444,8 +1662,7 @@ export class Bridge {
       this.notice(prompt.binding.topicId, 'This approval is closed or cannot currently be verified. No decision was submitted.'); return;
     }
     const token = randomBytes(16).toString('hex');
-    const markup: Json = { inline_keyboard: [[...prompt.options.keys()].map(code => ({
-      text: code === 'a' ? 'Allow once' : code === 'c' ? 'Cancel turn' : 'Decline', callback_data: `r:${token}:${code}` }))] };
+    const markup = this.approvalKeyboard(prompt, token);
     const prepared = this.screens.replacement(prompt.approval.deliveryKey, markup);
     const replacement = this.state.replaceApprovalCard(prompt.approval.deliveryKey, prompt.token, token, prepared.markup, prepared.parts);
     if (!replacement) {

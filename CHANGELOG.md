@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.25 — 2026-12-25
+
+- Remember the owner’s last confirmed model, reasoning effort, speed and permission mode for `/new` and `/new PATH`. Show the choices before creation and offer project defaults for a single conversation. Full Access and custom profiles require confirmation for each destination.
+- Preserve the original session’s model settings and supported permissions during `/clear`. Verify the replacement before switching the topic.
+- Recover file reviews after reconnects and late patch updates. `/approvals` checks the exact pending request. A missing, incomplete or oversized diff disables Allow. Revised patches retire old buttons.
+- Show supported MCP tool confirmations in the session topic. Railway deployment approval requires a matching review of staged changes from the current turn.
+- Deliver separate Codex replies while work continues, including in Widgets. Recover missed replies on reconnect and retain delivery receipts while a topic awaits recovery.
+- Update `ws` to 8.23.4 to address [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
+
 ## 0.1.24 — 2026-11-30
 
 - Add `/close` to unload a selected idle Codex session and archive its history while keeping the Telegram topic and messages. List sessions oldest first, omit missing and archived sessions, and refresh the same menu after each closure. Saved unloaded sessions remain eligible.

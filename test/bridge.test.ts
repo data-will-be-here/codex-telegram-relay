@@ -2,11 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { fixture, message, click, messageBody, approvalBody } from './helpers.js';
+import { fixture, message, click, messageBody, approvalBody, FakeCodex, FakeTelegram, temporary } from './helpers.js';
 import { Bridge } from '../src/bridge.js';
+import { State } from '../src/state.js';
 import { Outbox, TelegramError } from '../src/telegram.js';
 import { RpcError } from '../src/codex.js';
-import { array, object, string } from '../src/types.js';
+import { array, object, string, type Json } from '../src/types.js';
 
 test('automatic discovery picks up a later session in a new project and routes its messages while preserving ignored sessions', async () => {
   const f = await fixture();
@@ -338,7 +339,7 @@ test('a rejected reaction leaves accepted input successful and failed steering r
     await assert.rejects(f.bridge.update(message(1, 101, 'What is the progress?')));
     await f.drain();
     assert.equal(f.telegram.sent().length, 1);
-    assert.match(messageBody(f.telegram.sent()[0]!), /Delivery could not be confirmed/u);
+    assert.match(messageBody(f.telegram.sent()[0]!), /Delivery could not be confirmed.*Do not resend.*\/approvals.*\/questions/u);
     assert.equal(f.telegram.calls.some(call => call.method === 'setMessageReaction'), false);
 
     f.codex.sessions[0]!.status = 'idle';
@@ -369,6 +370,82 @@ test('commentary is suppressed and final delivery is deduplicated across native 
     assert.equal(f.telegram.sent().length, 1);
     assert.match(string(f.telegram.sent()[0]!.text), /Tests passed/u);
     assert.equal(f.telegram.sent()[0]!.message_thread_id, 101);
+  } finally { f.close(); }
+});
+
+test('a direct asynchronous reply reaches Telegram before the working turn finishes', async () => {
+  const f = await fixture();
+  try {
+    f.codex.sessions[0]!.status = 'active';
+    const turnId = 'running';
+    f.codex.histories.set('thread-a', [{ id: turnId, status: 'inProgress' }]);
+    await f.bridge.update(message(1, 101, 'Why did work stop?'));
+    const answer = { id: 'answer-now', type: 'agentMessage', phase: 'final_answer', delivery: 'async',
+      completedAtMs: Date.now() + 1, text: 'Work has resumed. I am checking the preview.' };
+    const event = { threadId: 'thread-a', turnId, item: answer };
+    await f.bridge.notification('item/completed', event);
+    await f.bridge.notification('item/completed', event);
+    await f.drain();
+    assert.deepEqual(f.telegram.sent().map(messageBody), [answer.text]);
+    assert.equal(f.telegram.sent()[0]!.message_thread_id, 101);
+
+    await f.bridge.notification('turn/completed', { threadId: 'thread-a', turn: { id: turnId, status: 'completed', items: [
+      answer, { id: 'turn-final', type: 'agentMessage', phase: 'final_answer', text: 'The preview tests passed.' },
+    ] } });
+    await f.drain();
+    assert.deepEqual(f.telegram.sent().map(messageBody), [answer.text, '✅ Turn finished\n\nThe preview tests passed.']);
+  } finally { f.close(); }
+});
+
+test('a reconnect recovers the missed answer to the latest Telegram question in Widgets view', async () => {
+  const f = await fixture();
+  try {
+    f.state.setViewMode('widgets');
+    f.codex.sessions[0]!.status = 'active';
+    const turn = { id: 'running', status: 'inProgress', items: [] as Json[] };
+    f.codex.histories.set('thread-a', [turn]);
+    f.bridge.streamEvent('turn/started', { threadId: 'thread-a', turn: { id: turn.id } });
+    const previous = Date.now() - 5000;
+    await f.bridge.update(message(1, 101, 'Is work still going?'));
+    const base = { type: 'agentMessage', phase: 'final_answer', delivery: 'async' };
+    const answer = { ...base, id: 'answer', text: 'Yes, I am testing the form.', completedAtMs: Date.now() + 1 };
+    turn.items.push(
+      { ...base, id: 'old', text: 'An older reply from before the question.', completedAtMs: previous },
+      { ...base, id: 'form', text: 'A separate input form.', questions: [{ title: 'Choose', options: ['A'] }], completedAtMs: Date.now() + 1 },
+      { ...base, id: 'held-by-native', text: 'A hidden answer.', moderation: { moderated: true }, completedAtMs: Date.now() + 1 },
+      answer,
+    );
+    const reconnect = new Bridge(f.bridge.config, f.state, f.codex, f.telegram);
+    await reconnect.discover();
+    await reconnect.notification('item/completed', { threadId: 'thread-a', turnId: turn.id, item: answer });
+    await f.drain();
+    assert.deepEqual(f.telegram.sent().map(messageBody), [answer.text]);
+    assert.equal(f.telegram.sent()[0]!.message_thread_id, 101);
+    assert.equal(f.state.viewMode(), 'widgets');
+    reconnect.close();
+  } finally { f.close(); }
+});
+
+test('a reconnect recovers a separate answer even after commentary used the pending reply', async () => {
+  const f = await fixture();
+  try {
+    f.codex.sessions[0]!.status = 'active';
+    const turn = { id: 'running', status: 'inProgress', items: [] as Json[] };
+    f.codex.histories.set('thread-a', [turn]);
+    f.bridge.streamEvent('turn/started', { threadId: 'thread-a', turn: { id: turn.id } });
+    await f.bridge.update(message(1, 101, 'Why did work stop?'));
+    await f.bridge.notification('item/completed', { threadId: 'thread-a', turnId: turn.id,
+      item: { id: 'commentary', type: 'agentMessage', phase: 'commentary', text: 'I am checking.' } });
+    await f.drain();
+    const answer = { id: 'answer', type: 'agentMessage', phase: 'final_answer', delivery: 'async',
+      completedAtMs: Date.now() + 1, text: 'Codex restarted. The work has resumed.' };
+    turn.items.push(answer);
+    f.bridge.close();
+    const reconnect = new Bridge(f.bridge.config, f.state, f.codex, f.telegram);
+    await reconnect.discover();
+    await f.drain();
+    assert.deepEqual(f.telegram.sent().map(messageBody), ['I am checking.', answer.text]);
+    reconnect.close();
   } finally { f.close(); }
 });
 
@@ -664,7 +741,101 @@ test('native cancel-only rejection is offered without inventing a decline decisi
   } finally { f.close(); }
 });
 
-test('file approval without its proposed diff stays in the terminal', async () => {
+test('/approvals can recover a late file diff for the exact turn without allowing an unseen change', async () => {
+  const f = await fixture();
+  try {
+    const params = { threadId: 'thread-a', itemId: 'item', turnId: 'new' };
+    f.codex.pending.add('file');
+    await f.bridge.notification('item/started', { ...params, turnId: 'old', item: { id: 'item', type: 'fileChange', changes: [{ path: 'old.ts', diff: '+wrong' }] } });
+    await f.bridge.request({ id: 'file', method: 'item/fileChange/requestApproval', params });
+    await f.drain();
+    assert.match(messageBody(f.telegram.sent().at(-1)!), /\/approvals/u);
+    await f.bridge.update(message(1, 101, '/approvals')); await f.drain();
+    const previous = object(f.telegram.sent().at(-1)!.reply_markup);
+    assert.doesNotMatch(JSON.stringify(previous), /Allow once/u);
+    assert.match(JSON.stringify(previous), /Decline/u);
+    f.codex.histories.set('thread-a', [{ id: 'new', status: 'inProgress', items: [
+      { type: 'fileChange', id: 'item', changes: [{ path: 'new.ts', diff: '+LATE' }] }] }]);
+    await f.bridge.update(message(2, 101, '/approvals')); await f.drain();
+    const card = f.telegram.sent().at(-1)!;
+    assert.match(messageBody(card), /LATE/u);
+    assert.match(JSON.stringify(card.reply_markup), /Allow once/u);
+    await f.bridge.update(click(3, string(object(array(array(previous.inline_keyboard)[0])[0]).callback_data)));
+    assert.deepEqual(f.codex.writes, []);
+  } finally { f.close(); }
+});
+
+test('a late native patch and a corrected patch rotate controls for the same live request', async () => {
+  const f = await fixture();
+  try {
+    const params = { threadId: 'thread-a', itemId: 'item', turnId: 'turn' };
+    f.codex.pending.add('file');
+    await f.bridge.request({ id: 'file', method: 'item/fileChange/requestApproval', params });
+    await f.drain();
+    const patch = async (diff: string) => {
+      await f.bridge.notification('item/fileChange/patchUpdated', { ...params, changes: [{ path: 'file.ts', diff }] });
+      await f.drain();
+      const last = f.telegram.sent().at(-1)!;
+      assert.match(messageBody(last), new RegExp(diff.slice(1), 'u'));
+      const buttons = array(object(last.reply_markup).inline_keyboard).flatMap(array).map(object);
+      return string(buttons.find(b => b.text === 'Allow once')!.callback_data);
+    };
+    const old = await patch('+INITIAL');
+    const latest = await patch('+CORRECTED');
+    assert.equal(await patch('+CORRECTED'), latest);
+    await f.bridge.update(click(1, old));
+    assert.equal(f.codex.writes.length, 0);
+    await f.bridge.update(click(2, latest));
+    await f.bridge.update(click(3, latest));
+    assert.equal(f.codex.writes.length, 1);
+    assert.deepEqual(f.codex.writes[0]!.params.result, { decision: 'accept' });
+  } finally { f.close(); }
+});
+
+test('an empty diff cannot authorize a file update or a fabricated positive callback', async () => {
+  const f = await fixture();
+  try {
+    f.codex.pending.add('empty');
+    await f.bridge.request({ id: 'empty', method: 'item/fileChange/requestApproval', params: {
+      threadId: 'thread-a', itemId: 'item', turnId: 'turn',
+      changes: [{ path: 'file.ts', kind: { type: 'update' }, diff: '' }] } });
+    await f.drain();
+    const buttons = array(object(f.telegram.sent().at(-1)!.reply_markup).inline_keyboard).flatMap(array).map(object);
+    assert.deepEqual(buttons.map(b => b.text), ['Decline']);
+    await f.bridge.update(click(1, string(buttons[0]!.callback_data).replace(/:d$/u, ':a')));
+    assert.equal(f.codex.writes.length, 0);
+  } finally { f.close(); }
+});
+
+test('oversized file changes only offer advertised safe decisions', async () => {
+  const f = await fixture();
+  try {
+    f.codex.pending.add('large');
+    await f.bridge.request({ id: 'large', method: 'item/fileChange/requestApproval', params: {
+      threadId: 'thread-a', itemId: 'item', turnId: 'turn', availableDecisions: ['accept', 'cancel'],
+      changes: [{ path: 'large.ts', diff: '+'.repeat(1024 * 1024) }] } });
+    await f.drain();
+    const last = f.telegram.sent().at(-1)!;
+    assert.match(messageBody(last), /1 MiB/u);
+    const buttons = array(object(last.reply_markup).inline_keyboard).flatMap(array).map(object);
+    assert.deepEqual(buttons.map(b => b.text), ['Cancel turn']);
+    await f.bridge.update(click(1, string(buttons[0]!.callback_data)));
+    assert.deepEqual(f.codex.writes[0]!.params.result, { decision: 'cancel' });
+  } finally { f.close(); }
+});
+
+test('/approvals distinguishes a native wait without a replayed request from an idle session', async () => {
+  const f = await fixture();
+  try {
+    const read = f.codex.read.bind(f.codex);
+    f.codex.read = async id => ({ ...await read(id), status: { type: 'active', activeFlags: ['waitingOnApproval'] } });
+    await f.bridge.update(message(1, 101, '/approvals')); await f.drain();
+    assert.match(messageBody(f.telegram.sent().at(-1)!), /waiting.*\/approvals.*\/stop/su);
+    assert.deepEqual(f.codex.writes, []);
+  } finally { f.close(); }
+});
+
+test('file approval without a live request cannot offer decisions', async () => {
   const f = await fixture();
   try {
     await f.bridge.request({ id: 'r1', method: 'item/fileChange/requestApproval', params: { threadId: 'thread-a', itemId: 'change1' } });
@@ -758,6 +929,90 @@ test('ambiguous topic creation is not repeated; the owner can bind the already c
     assert.equal(f.telegram.calls.filter(c => c.method === 'createForumTopic').length, 3);
   } finally { f.close(); }
 });
+
+for (const status of ['failed', 'uncertain'] as const) {
+  test(`topic creation marked ${status} keeps one recovery card through retention and relay restarts`, async t => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const temp = temporary();
+    const home = join(temp.dir, 'relay');
+    const project = join(temp.dir, 'project');
+    mkdirSync(project);
+    const config = { version: 1 as const, ownerId: 42, roots: [project], codexBinary: process.execPath };
+    const codex = new FakeCodex();
+    codex.sessions = [{ id: 'thread-new', cwd: project, name: 'New', status: 'idle' }];
+    const telegram = new FakeTelegram();
+    const call = telegram.call.bind(telegram);
+    let creates = 0;
+    telegram.call = async (method, params = {}) => {
+      if (method !== 'createForumTopic') return call(method, params);
+      creates++;
+      if (status === 'failed') throw new TelegramError('Bad Request: Invalid topic', 400);
+      await call(method, params);
+      throw new TelegramError('Created, response lost', 0);
+    };
+    let state = new State(home);
+    let bridge = new Bridge(config, state, codex, telegram);
+    const drain = async () => {
+      const outbox = new Outbox(state, telegram, config, 0);
+      while (await outbox.flushOne()) { /* Deliver notices. */ }
+    };
+    const cards = () => telegram.sent().filter(item => messageBody(item).includes('Choose an action below.'));
+    try {
+      await bridge.discover();
+      await drain();
+      assert.equal(cards().length, 1);
+      assert.equal(creates, 1);
+      const messageId = telegram.message;
+      const operation = state.topicOperation('thread-new')!;
+      const key = `topic-problem/${operation.attempt}`;
+      assert.equal(operation.status, status);
+      const buttons = array(object(cards()[0]!.reply_markup).inline_keyboard).flat().map(object);
+      const action = status === 'uncertain' ? ':b' : ':r';
+      const button = buttons.find(item => string(item.callback_data).endsWith(action));
+      assert.ok(button);
+      state.enqueueOwnerNotice('notice/ordinary', null, 'Ordinary notice.');
+      await drain();
+      assert.ok(state.promptMessage('notice/ordinary'));
+
+      for (let week = 0; week < 2; week++) {
+        t.mock.timers.setTime(Date.now() + 8 * 24 * 60 * 60_000);
+        state.prune();
+        bridge.close(); state.close();
+        state = new State(home);
+        bridge = new Bridge(config, state, codex, telegram);
+        await bridge.discover();
+        await drain();
+        assert.equal(cards().length, 1, 'cleanup and restart must not resend a recovery card');
+        assert.equal(creates, 1);
+      }
+      assert.equal(state.promptMessage('notice/ordinary'), undefined);
+
+      const selectRecovery = (update: number) => {
+        const event = click(update, string(button.callback_data));
+        const source = object(object(event.callback_query).message);
+        source.message_id = messageId;
+        delete source.message_thread_id;
+        return bridge.update(event);
+      };
+      await selectRecovery(1);
+      if (status === 'uncertain') {
+        await bridge.update(message(2, telegram.topic, '/bind'));
+        assert.equal(state.binding('thread-new')?.topicId, telegram.topic);
+        assert.equal(creates, 1);
+      } else {
+        await drain();
+        assert.equal(creates, 2, 'the original button explicitly starts one new attempt');
+        assert.notEqual(state.topicOperation('thread-new')?.attempt, operation.attempt);
+        assert.equal(cards().length, 2, 'the new failure has its own recovery card');
+      }
+      state.prune();
+      assert.equal(state.promptMessage(key), undefined, 'a resolved or superseded card can expire');
+      await selectRecovery(3);
+      assert.equal(creates, status === 'uncertain' ? 1 : 2);
+      assert.deepEqual(codex.writes, []);
+    } finally { bridge.close(); state.close(); temp.close(); }
+  });
+}
 
 test('a missing Telegram topic is recreated and its undelivered answer moves to the replacement topic', async () => {
   const f = await fixture();

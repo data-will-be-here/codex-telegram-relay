@@ -3,13 +3,21 @@ import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, un
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { privateDirectory } from './config.js';
-import { object, string, type Binding, type Json, type MessageMode } from './types.js';
+import { object, string, type Binding, type Json, type MessageMode, type SessionDefaults } from './types.js';
 import { type ViewMode, type WidgetCard, type WidgetDelivery } from './widget-types.js';
 import { type FormattedText } from './format.js';
 import { type ScreenSpec } from './screen-types.js';
 import { type UpdateCache } from './updates.js';
 
 const MAX_ACTIVE_DELIVERIES = 1000;
+const FILE_REVIEW_LIMIT = 1024 * 1024;
+export const FILE_TOO_LARGE = 'The proposed diff exceeds the 1 MiB review limit.';
+export function fileReviewError(changes: unknown[]): string | null {
+  if (!changes.length || !changes.every(raw => string(object(raw).path).trim() && string(object(raw).diff).trim())) {
+    return 'Codex did not supply a complete diff.';
+  }
+  return Buffer.byteLength(JSON.stringify(changes)) > FILE_REVIEW_LIMIT ? FILE_TOO_LARGE : null;
+}
 const OWNER_NOTICE_SQL = "(projectCwd IS NULL AND sourceThreadId IS NULL AND (key LIKE 'notice/%' OR key LIKE 'attention/status/%'))";
 const SETTLED_WIDGET_SQL = "(pinStatus<>'sending' AND everUncertain=0 AND (delivery IN ('retired','disabled') OR (delivery='new' AND json_extract(payload,'$.snapshot.finishedAt') IS NOT NULL) OR (delivery='active' AND json_extract(payload,'$.snapshot.finishedAt') IS NOT NULL AND sentRevision>=CAST(json_extract(payload,'$.revision') AS INTEGER))))";
 
@@ -43,6 +51,10 @@ export interface TopicRenameMenu {
 export type NewSessionPhase = 'selecting' | 'cancelled' | 'checking' | 'preparing' | 'starting' | 'uncertain' | 'known' | 'persisted' | 'topic' | 'ready' | 'failed';
 export interface NewSessionOperation {
   reset?: Binding;
+  defaults?: SessionDefaults;
+  defaultsOwner?: number;
+  confirmChoice?: number;
+  permissionConfirmed?: boolean;
   clearSettings?: import('./clear-settings.js').ClearSettingsSnapshot;
   candidateUsed?: boolean;
   explicitProject?: boolean;
@@ -106,6 +118,9 @@ export class State {
         DELETE FROM settings WHERE key='topicTitleMode';
         CREATE TABLE IF NOT EXISTS replies(threadId TEXT PRIMARY KEY, inputId INTEGER NOT NULL, turnId TEXT);
         CREATE TABLE IF NOT EXISTS turn_tasks(threadId TEXT NOT NULL, turnId TEXT NOT NULL, label TEXT, at INTEGER NOT NULL, PRIMARY KEY(threadId,turnId));
+        CREATE TABLE IF NOT EXISTS file_proposals(
+          threadId TEXT NOT NULL, turnId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL,
+          changes TEXT, reason TEXT, requestIdentity TEXT, PRIMARY KEY(threadId,turnId,itemId));
         CREATE TABLE IF NOT EXISTS approval_requests(identity TEXT PRIMARY KEY, threadId TEXT NOT NULL, turnId TEXT NOT NULL, requestId TEXT NOT NULL, status TEXT NOT NULL, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS approval_cards(identity TEXT PRIMARY KEY, deliveryKey TEXT NOT NULL UNIQUE, requestIdentity TEXT NOT NULL, ownerToken TEXT NOT NULL, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS topic_operations(threadId TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, attempt TEXT NOT NULL, status TEXT NOT NULL, retryAt INTEGER NOT NULL DEFAULT 0);
@@ -199,6 +214,15 @@ export class State {
   close(options: { retainLock?: boolean } = {}): void {
     if (!this.databaseClosed) { this.db.close(); this.databaseClosed = true; }
     if (!options.retainLock && existsSync(this.lock) && readFileSync(this.lock, 'utf8') === this.lockValue) unlinkSync(this.lock);
+  }
+  sessionDefaults(owner: number): SessionDefaults {
+    const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get('sessionDefaults/' + owner);
+    return row ? JSON.parse(string(row.value)) as SessionDefaults : {};
+  }
+  rememberSelection(owner: number, selection: SessionDefaults): void {
+    const next = { ...this.sessionDefaults(owner), ...selection };
+    this.db.prepare('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run('sessionDefaults/' + owner, JSON.stringify(next));
   }
   viewMode(): ViewMode { return this.db.prepare("SELECT value FROM settings WHERE key='view'").get()?.value === 'widgets' ? 'widgets' : 'classic'; }
   setViewMode(view: ViewMode): void {
@@ -602,6 +626,10 @@ export class State {
     return Number(result.changes) > 0;
   }
   finish(id: number, status: 'done' | 'uncertain' | 'rejected'): void { this.db.prepare('UPDATE incoming SET status=? WHERE id=?').run(status, id); }
+  inputReceivedAt(id: number): number | undefined {
+    const at = this.db.prepare('SELECT at FROM incoming WHERE id=?').get(id)?.at;
+    return typeof at === 'number' ? at : undefined;
+  }
   advance(id: number): void {
     this.db.prepare("INSERT INTO settings VALUES('offset',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(value AS INTEGER)<CAST(excluded.value AS INTEGER)").run(String(id + 1));
   }
@@ -660,6 +688,28 @@ export class State {
     const sessionName = label ?? binding?.taskName ?? binding?.sessionName ?? (sourceThreadId ? this.binding(sourceThreadId)?.sessionName : null) ?? null;
     this.db.prepare('INSERT OR IGNORE INTO outbox(key,topicId,text,markup,at,status,projectCwd,sourceThreadId,sessionName) VALUES(?,?,?,?,?,?,?,?,?)').run(key, topicId, text, markup === null ? null : JSON.stringify(markup), Date.now(), status, projectCwd ?? binding?.cwd ?? null, sourceThreadId ?? binding?.threadId ?? null, sessionName);
   }
+  // Only a live native request can claim a proposal. Persist no transport credentials or decision tokens here.
+  saveFileProposal(thread: string, turn: string, item: string, changes: unknown[], identity?: string, patch = false): boolean {
+    if (!thread || !turn || !item) return false;
+    const reason = fileReviewError(changes);
+    // A native patch can supersede an already displayed review. A history lookup cannot.
+    const update = this.db.prepare(`INSERT INTO file_proposals VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(threadId,turnId,itemId) DO UPDATE SET at=excluded.at,changes=excluded.changes,
+      reason=excluded.reason,requestIdentity=COALESCE(excluded.requestIdentity,file_proposals.requestIdentity)
+      WHERE (file_proposals.changes IS NOT excluded.changes OR file_proposals.reason IS NOT excluded.reason)
+        AND (? OR file_proposals.requestIdentity IS NULL OR (file_proposals.changes IS NULL AND excluded.changes IS NOT NULL
+          AND (excluded.requestIdentity IS NULL OR excluded.requestIdentity=file_proposals.requestIdentity)))`)
+      .run(thread, turn, item, Date.now(), reason ? null : JSON.stringify(changes), reason, identity ?? null, Number(patch));
+    if (!update.changes) return false;
+    this.db.exec('DELETE FROM file_proposals WHERE rowid IN (SELECT rowid FROM file_proposals ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 128)');
+    return true;
+  }
+  fileProposal(thread: string, turn: string, item: string, identity: string): { changes?: unknown[]; reason?: string } {
+    const row = this.db.prepare(`UPDATE file_proposals SET requestIdentity=? WHERE threadId=? AND turnId=? AND itemId=?
+      AND (requestIdentity IS NULL OR requestIdentity=?) RETURNING changes,reason`).get(identity, thread, turn, item, identity);
+    return !row ? {} : row.changes ? { changes: JSON.parse(string(row.changes)) as unknown[] } : { reason: string(row.reason) };
+  }
+
   approvalCard(cardIdentity: string, identity: string, threadId: string, turnId: string, requestId: string | number, ownerToken: string): ApprovalCard {
     this.db.prepare("INSERT OR IGNORE INTO approval_requests VALUES(?,?,?,?,'pending',?)")
       .run(identity, threadId, turnId, JSON.stringify(requestId), Date.now());
@@ -694,6 +744,21 @@ export class State {
   ownsApprovalCard(key: string, ownerToken: string): boolean {
     return this.db.prepare('SELECT ownerToken FROM approval_cards WHERE deliveryKey=?').get(key)?.ownerToken === ownerToken;
   }
+  finishMcpApprovalCard(key: string, ownerToken: string): void {
+    this.db.prepare("UPDATE approval_cards SET ownerToken='',at=? WHERE deliveryKey=? AND ownerToken=?").run(Date.now(), key, ownerToken);
+    this.db.prepare("UPDATE outbox SET status='cancelled' WHERE key=? AND status IN ('pending','held','sending')").run(key);
+  }
+  retireMcpApprovalCards(): { key: string; topicId: number; text: string }[] {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const live = "SELECT deliveryKey FROM approval_cards WHERE requestIdentity LIKE 'mcp/%' AND ownerToken!=''";
+      const messages = this.db.prepare(`SELECT key,topicId,text FROM outbox WHERE key IN (${live}) AND messageId IS NOT NULL`).all();
+      this.db.exec(`UPDATE outbox SET status='cancelled' WHERE key IN (${live}) AND status IN ('pending','held','sending')`);
+      this.db.exec(`UPDATE approval_cards SET ownerToken='' WHERE deliveryKey IN (${live})`);
+      this.db.exec('COMMIT');
+      return messages.map(row => ({ key: string(row.key), topicId: Number(row.topicId), text: string(row.text) }));
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
   approvalDeliveryActive(key: string): boolean {
     const row = this.db.prepare(`SELECT r.status AS requestStatus,o.status AS deliveryStatus FROM approval_cards c
       JOIN approval_requests r ON r.identity=c.requestIdentity JOIN outbox o ON o.key=c.deliveryKey WHERE c.deliveryKey=?`).get(key);
@@ -704,10 +769,13 @@ export class State {
     return Number(this.db.prepare("UPDATE approval_requests SET status='consumed',at=? WHERE identity=? AND status='pending'").run(Date.now(), identity).changes) === 1;
   }
   resolveApproval(threadId: string, requestId: string | number): void {
+    this.db.prepare('DELETE FROM file_proposals WHERE requestIdentity IN (SELECT identity FROM approval_requests WHERE threadId=? AND requestId=?)')
+      .run(threadId, JSON.stringify(requestId));
     this.db.prepare("UPDATE approval_requests SET status='resolved',at=? WHERE threadId=? AND requestId=?").run(Date.now(), threadId, JSON.stringify(requestId));
     this.cancelResolvedApprovalCards();
   }
   resolveApprovalTurn(threadId: string, turnId: string): void {
+    this.db.prepare('DELETE FROM file_proposals WHERE threadId=? AND turnId=?').run(threadId, turnId);
     this.db.prepare("UPDATE approval_requests SET status='resolved',at=? WHERE threadId=? AND (turnId=? OR turnId='')").run(Date.now(), threadId, turnId);
     this.cancelResolvedApprovalCards();
   }
@@ -825,11 +893,22 @@ export class State {
   prune(): void {
     this.db.prepare("DELETE FROM turn_stops WHERE status='completed' AND at<?").run(Date.now() - 7 * 24 * 60 * 60_000);
     const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    this.db.prepare('DELETE FROM file_proposals WHERE at<?').run(cutoff);
     this.db.prepare("DELETE FROM incoming WHERE at<? AND status IN ('done','rejected')").run(cutoff);
     this.db.prepare("DELETE FROM agent_restarts WHERE json_extract(payload,'$.at')<? AND status IN ('sent','failed','dismissed')").run(cutoff);
-    this.db.prepare("DELETE FROM outbox WHERE at<? AND status IN ('sent','cancelled','pin-uncertain') AND key NOT IN (SELECT c.deliveryKey FROM approval_cards c JOIN approval_requests r ON r.identity=c.requestIdentity WHERE r.status IN ('pending','consumed'))").run(cutoff);
-    this.db.prepare("DELETE FROM approval_cards WHERE at<? AND requestIdentity IN (SELECT identity FROM approval_requests WHERE status='resolved') AND deliveryKey NOT IN (SELECT key FROM outbox WHERE status='uncertain')").run(cutoff);
-    this.db.prepare("DELETE FROM approval_requests WHERE status='resolved' AND at<? AND identity NOT IN (SELECT requestIdentity FROM approval_cards)").run(cutoff);
+    // The sent recovery card identifies both the attempt and the message allowed to recover it.
+    this.db.prepare(`DELETE FROM outbox
+      WHERE at<? AND status IN ('sent','cancelled','pin-uncertain')
+        AND key NOT IN (SELECT c.deliveryKey FROM approval_cards c JOIN approval_requests r ON r.identity=c.requestIdentity
+          WHERE r.status IN ('pending','consumed') AND (r.identity NOT LIKE 'mcp/%' OR c.ownerToken!=''))
+        AND NOT (status='sent' AND key IN (
+          SELECT 'topic-problem/' || attempt FROM topic_operations WHERE status IN ('failed','uncertain')
+        ))`).run(cutoff);
+    this.db.prepare(`DELETE FROM approval_cards WHERE at<? AND
+      (requestIdentity IN (SELECT identity FROM approval_requests WHERE status='resolved') OR requestIdentity LIKE 'mcp/%' AND ownerToken='')
+      AND deliveryKey NOT IN (SELECT key FROM outbox WHERE status='uncertain')`).run(cutoff);
+    this.db.prepare(`DELETE FROM approval_requests WHERE (status='resolved' OR identity LIKE 'mcp/%' AND status='pending')
+      AND at<? AND identity NOT IN (SELECT requestIdentity FROM approval_cards)`).run(cutoff);
     this.db.prepare('DELETE FROM async_answers WHERE at<? AND threadId NOT IN (SELECT threadId FROM host_watch)').run(cutoff);
     this.db.prepare('DELETE FROM question_progress WHERE at<?').run(cutoff);
     this.db.prepare('DELETE FROM turn_tasks WHERE at<? AND NOT EXISTS (SELECT 1 FROM bindings b WHERE b.threadId=turn_tasks.threadId AND b.taskTurnId=turn_tasks.turnId)').run(cutoff);

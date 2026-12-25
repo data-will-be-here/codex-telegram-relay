@@ -1,4 +1,16 @@
-import { object, type Json } from './types.js';
+import { object, type Json, type PermissionPatch } from './types.js';
+
+export const builtinSandboxes: ReadonlyMap<string, string> = new Map([
+  [':workspace', 'workspaceWrite'], [':read-only', 'readOnly'], [':danger-full-access', 'dangerFullAccess'],
+]);
+
+export function permissionPatchApplied(settings: Json, patch: PermissionPatch): boolean {
+  const sandbox = builtinSandboxes.get(patch.permissions ?? '');
+  return (patch.permissions === undefined || object(settings.activePermissionProfile).id === patch.permissions) &&
+    (!sandbox || object(settings.sandboxPolicy).type === sandbox) &&
+    (patch.approvalPolicy === undefined || settings.approvalPolicy === patch.approvalPolicy) &&
+    (patch.approvalsReviewer === undefined || settings.approvalsReviewer === patch.approvalsReviewer);
+}
 
 /** Bind confirmation to the actual session policy, including custom sandbox roots. */
 export function permissionSignature(settings: Json): string {

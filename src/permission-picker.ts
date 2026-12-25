@@ -51,6 +51,17 @@ function choices(snapshot: PermissionSnapshot): Choice[] {
   return [...ordered, ...available.filter(item => !NAMES.has(item.patch.permissions!))];
 }
 
+export function permissionAvailable(snapshot: PermissionSnapshot, patch: PermissionPatch): boolean {
+  return choices(snapshot).some(c => c.patch.permissions === patch.permissions &&
+    c.patch.approvalPolicy === patch.approvalPolicy && c.patch.approvalsReviewer === patch.approvalsReviewer);
+}
+export function permissionLabel(patch: PermissionPatch): string {
+  return patch.approvalsReviewer === 'auto_review' ? 'Approve for me' : NAMES.get(patch.permissions!) ?? label(patch.permissions!);
+}
+export function needsConfirmation(patch: PermissionPatch): boolean {
+  return patch.permissions === ':danger-full-access' || !NAMES.has(patch.permissions!);
+}
+
 /** Only explicit, topic-scoped owner selections may change native session permissions. */
 export class PermissionPicker {
   private menus = new Map<string, Menu>();
@@ -158,13 +169,14 @@ export class PermissionPicker {
         // Consume before writing. An uncertain native write must never be replayed by another click.
         this.retire(menu); writing = true;
         await this.codex.updatePermissions!(menu.binding.threadId, choice.patch, menu.signature);
+        this.state.rememberSelection(this.ownerId, { permissions: choice.patch });
         if (menu.agents.length && this.inspect && this.replace) {
           menu.snapshot = await this.catalog(menu.binding); menu.signature = permissionSignature(menu.snapshot.settings);
           menu.agents = await this.inspect(menu.binding); delete menu.confirmation; delete menu.restart;
-          menu.notice = `Selected: ${choice.text}. Saved for following turns in this session.`;
+          menu.notice = `Selected: ${choice.text}. Saved for following turns in this session and as the default for /new.`;
           this.menus.set(menu.binding.threadId, menu); menu.expires = Date.now() + LIFETIME;
           const screen = this.screen(menu); await this.edit(menu, screen.text, screen.markup);
-        } else await this.complete(menu, `Selected: ${choice.text}.\nSaved for following turns in this session.`);
+        } else await this.complete(menu, `Selected: ${choice.text}.\nSaved for following turns in this session and as the default for /new.`);
         return 'done';
       }
       delete menu.confirmation; delete menu.restart; delete menu.dismiss;
@@ -223,7 +235,7 @@ export class PermissionPicker {
       (menu.agents.length > 5 ? `\n+ ${menu.agents.length - 5} more` : '') + '\nTheir settings are independent. Codex blocks direct changes to these workers; replacements can inherit the new root mode.' :
       menu.agentsUnknown ? '\n\nAgent settings could not be verified. Reopen the menu after connection recovery.' : '';
     return { text: `Session permissions\nCurrent: ${name}\n\nChoose a mode. Approve for me uses automatic approval review within the workspace profile.` +
-      '\nChanges apply to following turns; pending approvals retain their existing controls.' + (menu.notice ? `\n${menu.notice}` : '') + agentText +
+      '\nSelections also become defaults for /new. Existing pending approvals keep their controls.' + (menu.notice ? `\n${menu.notice}` : '') + agentText +
       (pending ? pending.status === 'uncertain' ? '\n\nA previous replacement request has an unknown outcome. Check the root history before another request.' : '\n\nAn agent replacement request is pending.' : '') +
       (!options.length ? '\nNo options are currently available.' : '') + (pages > 1 ? `\nPage ${menu.page + 1}/${pages}` : ''), markup: { inline_keyboard: rows } };
   }

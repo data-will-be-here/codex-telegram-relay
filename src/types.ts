@@ -43,11 +43,16 @@ export interface RpcRequest {
 export interface AgentOrigin { threadId: string; name: string; }
 export interface ModelSettings { model: string; effort?: string; serviceTier: string; }
 export interface PermissionPatch { permissions?: string; approvalPolicy?: 'on-request' | 'never'; approvalsReviewer?: 'user' | 'auto_review'; }
+export interface SessionDefaults {
+  model?: ModelSettings;
+  permissions?: PermissionPatch;
+}
 export interface PermissionSnapshot { settings: Json; profiles: Json[]; requirements: Json; autoReview: boolean; }
 export interface PermissionAgent { threadId: string; cwd: string; name: string; settings?: Json; waiting: boolean; }
 
 export interface Codex {
   runtimeInfo?(): import('./runtime-info.js').RuntimeInfo;
+  creationPermissions?(cwd: string): Promise<PermissionSnapshot>;
   permissionCatalog?(threadId: string, cwd: string): Promise<PermissionSnapshot>;
   permissionState?(threadId: string): Json | undefined;
   updatePermissions?(threadId: string, patch: PermissionPatch, expected: string): Promise<void>;
@@ -57,7 +62,7 @@ export interface Codex {
   unsubscribe?(threadId: string): Promise<void>;
   archive?(threadId: string): Promise<void>;
   interrupt?(threadId: string, turnId: string): Promise<unknown>;
-  createThread?(cwd: string, marker: string, source?: 'clear', snapshot?: import('./clear-settings.js').ClearSettingsSnapshot): Promise<Json>;
+  createThread?(cwd: string, marker: string, source?: 'clear', snapshot?: import('./clear-settings.js').ClearSettingsSnapshot, defaults?: SessionDefaults): Promise<Json>;
   setThreadName?(threadId: string, name: string): Promise<void>;
   storedThreads?(cwd: string): Promise<Json[]>;
   nonArchivedThread?(threadId: string, timeoutMs?: number): Promise<Json | undefined>;
@@ -71,6 +76,7 @@ export interface Codex {
   attach(threadId: string): Promise<Json>;
   read(threadId: string, timeoutMs?: number): Promise<Json>;
   turns(threadId: string, timeoutMs?: number): Promise<Json[]>;
+  recentTurnItems?(threadId: string, turnId: string): Promise<Json[]>;
   start(threadId: string, text: string | UserInput[]): Promise<unknown>;
   steer(threadId: string, turnId: string, text: string | UserInput[]): Promise<unknown>;
   respond(id: string | number, result: Json): Promise<void>;
