@@ -237,7 +237,7 @@ Setup and each relay start synchronize the English command menu with `setMyComma
 | Input | Behaviour |
 | --- | --- |
 | Text in a project topic | Answer its pending question; otherwise steer the running turn or start a turn in the idle session |
-| `/sessions` | Show the saved session/topic bindings |
+| `/sessions` | Show saved topics, session IDs and connection status |
 | `/close` | Pick an idle session to unload and archive immediately |
 | `/new [PATH]` | Choose a conversation location, or open an existing project folder directly |
 | `/clear` | Start a fresh conversation in this topic, preserving Telegram history, model settings and supported permissions |
@@ -422,6 +422,12 @@ Existing configurations keep their saved executable; an old configuration withou
 An explicit `--codex-bin PATH` selects fixed mode. A failed fixed choice does not silently switch installations. `npm start -- doctor --codex-auto` previews automatic selection without changing files. `doctor` shows separate relay/proxy/daemon versions, source, path and the basic API check; `/status` shows only safe version fields without local paths. Different version numbers do not themselves imply incompatibility. Metadata that cannot be read is reported as unknown.
 
 `npm start -- doctor --check-codex-update` optionally reads the official public stable-version metadata. Normal startup and reconnect do not check or install Codex updates, change `CODEX_HOME`, or restart the shared daemon. CI checks both the pinned baseline and a separately resolved current stable installation/proxy command; this smoke test is not a full Telegram acceptance test.
+
+**Local diagnostics on dev (unreleased).** After setup says “Pairing saved locally”, the bot is paired even if Telegram did not confirm the welcome message. Check the chat, run `npm start -- doctor`, then use `npm start`. No second setup is needed.
+
+Doctor checks the Codex connection and Telegram independently. It reports private-topic support, webhook status, pending work, uncertain outcomes and operations still marked in progress. Before repeating an operation with no confirmed outcome, check Telegram and Codex. A saved topic in `/sessions` can be disconnected or paused. The status beside it explains the local reason when known.
+
+For a report to share, run `node --no-warnings dist/src/cli.js doctor --redact` from the built checkout. It omits paths, session rows and the bot username. Counts and software versions remain visible. Review the report before sharing. Neither a successful bot check nor an empty queue confirms delivery to a particular topic.
 
 If discovery fails, select the installed native executable explicitly:
 

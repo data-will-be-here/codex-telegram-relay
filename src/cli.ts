@@ -11,10 +11,10 @@ import { Bridge } from './bridge.js';
 import { CodexClient } from './codex.js';
 import { connectCodex, saveCodexSelection, SelectionConflict } from './codex-connection.js';
 import { relayVersion } from './runtime-info.js';
-import { latestCodexVersion } from './codex-release.js';
+import { doctor } from './doctor.js';
 import { Drafts } from './drafts.js';
 import { syncCommandMenu } from './commands.js';
-import { configExists, dataDirectory, loadConfig, readConfig, saveConfig, updateConfig, validateBinary, protectWindowsDirectory, allowedSessionDirectory, type Config } from './config.js';
+import { configExists, dataDirectory, loadConfig, readConfig, saveConfig, updateConfig, validateBinary, protectWindowsDirectory, type Config } from './config.js';
 import { Files, type FileRequest } from './files.js';
 import { Outbox, TelegramClient, TelegramError } from './telegram.js';
 import { array, integer, object, string, type Json } from './types.js';
@@ -114,39 +114,16 @@ async function setup(args: string[]): Promise<void> {
     const config: Config = { version: 1, ownerId, roots, codexBinary: selection.config.codexBinary,
       codexSelection: selection.config.codexSelection!, sessionScope: scope };
     saveConfig(home, config, token);
-    await telegram.call('sendMessage', { chat_id: ownerId, ...withProjectHeader({ text: `Paired with your local Codex Telegram Relay. Start the relay on your computer to connect ${scope === 'all' ? 'all interactive Codex sessions, including future projects' : 'the selected projects'}.`, entities: [] }) });
+    console.log('Pairing saved locally.\nCheck the connection with npm start -- doctor.\nStart the relay with npm start.');
+    const greeting = object(await telegram.call('sendMessage', {
+      chat_id: ownerId,
+      ...withProjectHeader({ text: `Paired with your local Codex Telegram Relay. Start the relay on your computer to connect ${scope === 'all' ? 'all interactive Codex sessions, including future projects' : 'the selected projects'}.`, entities: [] }),
+    }).catch(() => undefined));
+    if ((integer(greeting.message_id) ?? 0) < 1 || object(greeting.chat).id !== ownerId) {
+      throw new Error('Delivery of the welcome message was not confirmed. Your pairing is saved. Check Telegram. You do not need to repeat setup.');
+    }
+    console.log('Telegram confirmed the welcome message.');
     await commandMenu(telegram, ownerId);
-    console.log(`Paired. Private configuration saved outside the checkout: ${home}\nRun: npm start`);
-  } finally { codex.close(); }
-}
-
-async function doctor(args: string[]): Promise<void> {
-  const override = binaryFlag(args);
-  const configured = configExists(dataDirectory()) ? loadConfig(dataDirectory(), { deferBinary: true }) : undefined;
-  const config: Config = configured?.config ?? { version: 1, ownerId: 1, roots: [], sessionScope: 'all', codexBinary: '', codexSelection: { mode: 'auto' } };
-  if (args.includes('--codex-auto') && !override) config.codexSelection = { mode: 'auto' };
-  const selection = await connectCodex(config, { createClient: () => new CodexClient(), ...(override ? { override } : {}) });
-  const codex = selection.client;
-  try {
-    const info = codex.runtimeInfo();
-    console.log(`Relay: ${info.relayVersion}\nProxy: ${info.proxyVersion ?? 'unknown'}\nDaemon: ${info.daemonVersion ?? 'unknown'}\nAPI: ${info.compatibility}\nSelection: ${selection.config.codexSelection?.mode ?? 'fixed (legacy)'}; source: ${selection.candidate.source}${selection.fallback ? ' (fallback)' : ''}\nExecutable: ${selection.candidate.binary}`);
-    if (args.includes('--check-codex-update')) {
-      const latest = await latestCodexVersion();
-      console.log(`Latest stable Codex: ${latest ?? 'unavailable'} (public metadata only; nothing installed).`);
-    }
-    const sessions = await codex.list();
-    console.log(`Native shared-daemon connection: OK\nLoaded interactive sessions: ${sessions.length}\nNo threads resumed, no model turns started, no settings changed.`);
-    if (configured) console.log(`Session discovery: ${configured.config.sessionScope === 'all' ? 'automatic (all projects)' : 'selected projects'}`);
-    for (const session of sessions) {
-      const reason = !configured ? '' : configured.config.ignoredThreadIds?.includes(session.id) ? ' [ignored]' : allowedSessionDirectory(session.cwd, configured.config) ? ' [eligible]' : ' [project not selected]';
-      console.log(`  ${session.id.slice(0, 8)}  ${session.status}  ${session.cwd}${reason}`);
-    }
-    if (configured) {
-      const { config, token } = configured;
-      const username = await verifyBot(new TelegramClient(token));
-      console.log(`Bot: @${username}; private topics: OK; owner configured; project roots: ${config.roots.length}`);
-      if (selection.changed) console.log('A verified Codex selection is available. Doctor changed no files; start will save it after the shared-daemon check.');
-    } else console.log('Bot configuration: not yet created. Run setup.');
   } finally { codex.close(); }
 }
 
@@ -464,7 +441,7 @@ async function main(): Promise<void> {
     console.log('Project added. Restart the relay to apply.'); return;
   }
   if (command !== 'help' && command !== '--help' && command !== '-h') throw new Error('Unknown command. Run with --help.');
-  console.log('Codex Telegram Relay\n\nsetup                 Pair your own bot and select existing CLI projects\nsetup --scope all     Explicitly connect all interactive sessions and future projects\nstart                 Relay events and replies through private project topics\ndoctor                Read-only shared-daemon/bot diagnostics\nprojects add PATH     Add a project to selected mode (restart afterwards)\nsessions scope        Show the local discovery mode\nsessions scope all    Automatically include new projects (restart afterwards)\nsessions scope selected  Limit discovery to selected projects (restart afterwards)\nsessions ignore ID    Stop relaying one session (restart afterwards)\nsessions unignore ID  Re-enable an existing session (restart afterwards)\n\nRequires Node.js 22.13+, Codex CLI with app-server proxy, and a running Codex session.\nSetup defaults to automatic Codex selection (managed current, then PATH). Existing installations keep their saved executable.\nStart and doctor accept --codex-auto to opt into automatic selection, or --codex-bin /absolute/path/to/native/codex[.exe] for a fixed executable. Doctor never saves selection changes.\nUse doctor --check-codex-update for an optional public stable-version lookup; it never installs updates.\nConfiguration: ' + dataDirectory());
+  console.log('Codex Telegram Relay\n\nsetup                 Pair your own bot and select existing CLI projects\nsetup --scope all     Explicitly connect all interactive sessions and future projects\nstart                 Relay events and replies through private project topics\ndoctor                Check local queues, Codex and Telegram without sending messages\ndoctor --redact       Omit local paths, session details and bot identity\nprojects add PATH     Add a project to selected mode (restart afterwards)\nsessions scope        Show the local discovery mode\nsessions scope all    Automatically include new projects (restart afterwards)\nsessions scope selected  Limit discovery to selected projects (restart afterwards)\nsessions ignore ID    Stop relaying one session (restart afterwards)\nsessions unignore ID  Re-enable an existing session (restart afterwards)\n\nRequires Node.js 22.13+, Codex CLI with app-server proxy, and a running Codex session.\nSetup defaults to automatic Codex selection (managed current, then PATH). Existing installations keep their saved executable.\nStart and doctor accept --codex-auto to opt into automatic selection, or --codex-bin /absolute/path/to/native/codex[.exe] for a fixed executable. Doctor never saves selection changes.\nUse doctor --check-codex-update for an optional public stable-version lookup; it never installs updates.\nConfiguration: ' + dataDirectory());
   console.log('\nFile export (local opt-in):\nfiles enable|disable   Allow or revoke outgoing files for this installation\nfiles                 Show export setting\nsend-file PATH        Send one project file to its session topic\n  --session ID        Exact ID or unique prefix (default: CODEX_THREAD_ID, then unique project)\n  --as document       Preserve any file as a document; auto sends MP4 as video\n  --caption TEXT      Optional literal caption\n  --request-id ID     Stable caller ID; reuse it for the same attempt\n  --no-wait           Return queued receipt immediately\nfiles status ID       Inspect durable result; uncertain uploads are never auto-replayed');
   console.log('\nNew sessions work out of the box. Optional customization (restart afterwards):\nnew                         Show effective creation locations\nnew enable --project PATH   Add a project for /new\nnew enable --scratch-root PATH  Override the conversations directory\nnew disable                 Disable new creation, preserving existing conversations');
   console.log('\nStartup updates: interactive Git installations offer Update now? [Y/n].\nBackground launches only show update notices; installation requires terminal consent.\nstart --no-update-check      Skip the release check and prompt for this launch');

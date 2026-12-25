@@ -193,9 +193,13 @@ export function loadConfig(home: string, options: { codexBinary?: string; recove
     }
   }
   config.codexBinary = binary;
+  return { config, token: readBotToken(home), binaryChanged: binary !== savedBinary };
+}
+
+export function readBotToken(home: string): string {
   const token = privateRead(join(home, 'bot.token'), 4096).trim();
   if (!/^\d{5,16}:[A-Za-z0-9_-]{20,200}$/u.test(token)) throw new Error('Invalid bot token file.');
-  return { config, token, binaryChanged: binary !== savedBinary };
+  return token;
 }
 
 function checkPrivateTarget(path: string): void {

@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { renameSync } from 'node:fs';
+import { join } from 'node:path';
 import { fixture, message, messageBody } from './helpers.js';
 
 test('saved but unloaded session is distinguished from a healthy attached topic', async () => {
@@ -72,7 +74,38 @@ test('sessions reports both saved topic numbers and actual relay attachment', as
     await f.bridge.update(message(908, 101, '/sessions'));
     await f.drain();
     const reply = f.telegram.sent().map(messageBody).at(-1)!;
-    assert.match(reply, /Saved topic: #101 \(not attached; saved binding only\)/u);
-    assert.match(reply, /Saved topic: #102 \(connected\)/u);
+    assert.match(reply, /thread-a\nSaved topic #101 · Not connected/u);
+    assert.match(reply, /thread-b\nSaved topic #102 · Connected/u);
+    assert.equal(f.codex.writes.length, 0);
+  } finally { f.close(); }
+});
+
+test('/sessions distinguishes a temporary pause from an exclusion or archived session without contacting Codex', async () => {
+  const f = await fixture();
+  try {
+    const before = f.state.bindings();
+    f.codex.list = f.codex.read = async () => { throw new Error('The saved session list should use local state'); };
+    const sessions = async (id: number) => {
+      await f.bridge.update(message(id, 102, '/sessions'));
+      await f.drain();
+      return messageBody(f.telegram.sent().at(-1)!);
+    };
+    const away = join(f.dir, 'away');
+    renameSync(f.projectA, away);
+    const paused = await sessions(909);
+    assert.ok(paused.includes('Saved topic #101 · Paused — folder unavailable'));
+    assert.ok(paused.includes('Saved topic #102 · Connected'));
+    assert.equal(paused.includes(f.dir), false);
+    renameSync(away, f.projectA);
+    assert.ok((await sessions(910)).includes('Saved topic #101 · Connected'));
+    f.bridge.config.roots = [f.projectB];
+    assert.ok((await sessions(911)).includes('Saved topic #101 · Paused — outside selected projects'));
+    f.bridge.config.ignoredThreadIds = ['thread-a'];
+    f.state.setSessionArchived('thread-b', true);
+    const excluded = await sessions(912);
+    assert.ok(excluded.includes('Saved topic #101 · Paused — ignored locally'));
+    assert.ok(excluded.includes('Saved topic #102 · Archived'));
+    assert.deepEqual(f.state.bindings(), before);
+    assert.deepEqual(f.codex.writes, []);
   } finally { f.close(); }
 });

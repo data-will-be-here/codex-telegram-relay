@@ -1209,7 +1209,9 @@ export class Bridge {
       return;
     }
     if (text === '/sessions') {
-      this.screen(topicId, 'Sessions', this.state.bindings().map(b => `${b.title}\n${b.threadId}\nSaved topic: #${b.topicId}${this.config.ignoredThreadIds?.includes(b.threadId) ? ' (ignored)' : this.state.archivedSession(b.threadId) ? ' (closed)' : this.attached.has(b.threadId) ? ' (connected)' : ' (not attached; saved binding only)'}`).join('\n\n') || 'No sessions attached. Open Codex in an eligible project and send its first prompt.'); return;
+      const sessions = this.state.bindings().map(b => `${b.title}\n${b.threadId}\nSaved topic #${b.topicId} · ${this.sessionStatus(b)}`);
+      this.screen(topicId, 'Sessions', sessions.join('\n\n') || 'No saved topics yet. Open Codex in an eligible project and send its first prompt.');
+      return;
     }
     if (text === '/status') { const runtime = this.codex.runtimeInfo?.(); this.screens.enqueue(`attention/status/${randomUUID()}`, topicId, `Connected sessions: ${this.attached.size}\nRelay: ${runtime?.relayVersion ?? 'unknown'}\nProxy: ${runtime?.proxyVersion ?? 'unknown'}\nDaemon: ${runtime?.daemonVersion ?? 'unknown'}\nAPI: ${runtime?.compatibility ?? 'unknown'}\nSession discovery: ${this.config.sessionScope === 'all' ? 'automatic (all projects)' : 'selected projects'}\nView for all topics: ${this.state.viewMode() === 'widgets' ? 'Widgets · experimental' : 'Classic'}\nMessage mode: ${this.state.messageMode()}\nLive previews: ${this.state.streamingEnabled() ? 'on' : 'off'}\nPending final answers: ${this.state.pendingFinalCount()}\nUncertain deliveries: ${this.state.uncertainCount()}\nTopics awaiting recovery: ${this.state.topicOperations().length}\nConfirmed /model and /permissions selections apply to this session and future /new conversations.\nChecked: ${new Date().toISOString()}`, null, { kind: 'info', title: 'Relay status' }, true); return; }
     if (/^\/stream(?:\s|$)/u.test(text)) {
@@ -1332,6 +1334,20 @@ export class Bridge {
       const click = createHash('sha256').update(string(callback.id)).digest('hex');
       this.state.enqueue(`attention/widget-answer/${token}/${click}`, current.topicId, answer.text, null, current.cwd, current.threadId, displayName(answer.binding));
     }
+  }
+
+  private sessionStatus({ threadId, topicId, cwd }: Binding): string {
+    if (this.config.ignoredThreadIds?.includes(threadId)) return 'Paused — ignored locally';
+    if (this.state.archivedSession(threadId)) return 'Archived';
+    const access = sessionDirectoryAccess(cwd, this.config, this.state.ownsScratch(cwd, threadId));
+    if (access === 'unavailable') return 'Paused — folder unavailable';
+    if (access === 'denied') return 'Paused — outside selected projects';
+    if (this.state.topicOperation(threadId)) return 'Paused — topic recovery';
+    if (this.observedUnmaterialized.has(threadId)) return 'Waiting for first local message';
+    if (this.connectingSessions.has(threadId)) return 'Connecting';
+    if (this.closingSessions.has(threadId)) return 'Closing';
+    if (!this.attached.has(threadId) || this.closed) return 'Not connected';
+    return this.state.resettingTopic(topicId) ? 'Switching sessions' : 'Connected';
   }
 
   private async connectionStatus(binding: Binding): Promise<string> {
