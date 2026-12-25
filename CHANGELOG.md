@@ -7,6 +7,7 @@
 - Recover file reviews after reconnects and late patch updates. `/approvals` checks the exact pending request. A missing, incomplete or oversized diff disables Allow. Revised patches retire old buttons.
 - Show supported MCP tool confirmations in the session topic. Railway deployment approval requires a matching review of staged changes from the current turn.
 - Deliver separate Codex replies while work continues, including in Widgets. Recover missed replies on reconnect and retain delivery receipts while a topic awaits recovery.
+- Update `ws` to 8.23.4 to address [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
 
 ## 0.1.24 — 2026-11-30
 
