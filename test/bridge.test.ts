@@ -339,7 +339,7 @@ test('a rejected reaction leaves accepted input successful and failed steering r
     await assert.rejects(f.bridge.update(message(1, 101, 'What is the progress?')));
     await f.drain();
     assert.equal(f.telegram.sent().length, 1);
-    assert.match(messageBody(f.telegram.sent()[0]!), /Delivery could not be confirmed/u);
+    assert.match(messageBody(f.telegram.sent()[0]!), /Delivery could not be confirmed.*Do not resend.*\/approvals.*\/questions/u);
     assert.equal(f.telegram.calls.some(call => call.method === 'setMessageReaction'), false);
 
     f.codex.sessions[0]!.status = 'idle';
@@ -741,7 +741,101 @@ test('native cancel-only rejection is offered without inventing a decline decisi
   } finally { f.close(); }
 });
 
-test('file approval without its proposed diff stays in the terminal', async () => {
+test('/approvals can recover a late file diff for the exact turn without allowing an unseen change', async () => {
+  const f = await fixture();
+  try {
+    const params = { threadId: 'thread-a', itemId: 'item', turnId: 'new' };
+    f.codex.pending.add('file');
+    await f.bridge.notification('item/started', { ...params, turnId: 'old', item: { id: 'item', type: 'fileChange', changes: [{ path: 'old.ts', diff: '+wrong' }] } });
+    await f.bridge.request({ id: 'file', method: 'item/fileChange/requestApproval', params });
+    await f.drain();
+    assert.match(messageBody(f.telegram.sent().at(-1)!), /\/approvals/u);
+    await f.bridge.update(message(1, 101, '/approvals')); await f.drain();
+    const previous = object(f.telegram.sent().at(-1)!.reply_markup);
+    assert.doesNotMatch(JSON.stringify(previous), /Allow once/u);
+    assert.match(JSON.stringify(previous), /Decline/u);
+    f.codex.histories.set('thread-a', [{ id: 'new', status: 'inProgress', items: [
+      { type: 'fileChange', id: 'item', changes: [{ path: 'new.ts', diff: '+LATE' }] }] }]);
+    await f.bridge.update(message(2, 101, '/approvals')); await f.drain();
+    const card = f.telegram.sent().at(-1)!;
+    assert.match(messageBody(card), /LATE/u);
+    assert.match(JSON.stringify(card.reply_markup), /Allow once/u);
+    await f.bridge.update(click(3, string(object(array(array(previous.inline_keyboard)[0])[0]).callback_data)));
+    assert.deepEqual(f.codex.writes, []);
+  } finally { f.close(); }
+});
+
+test('a late native patch and a corrected patch rotate controls for the same live request', async () => {
+  const f = await fixture();
+  try {
+    const params = { threadId: 'thread-a', itemId: 'item', turnId: 'turn' };
+    f.codex.pending.add('file');
+    await f.bridge.request({ id: 'file', method: 'item/fileChange/requestApproval', params });
+    await f.drain();
+    const patch = async (diff: string) => {
+      await f.bridge.notification('item/fileChange/patchUpdated', { ...params, changes: [{ path: 'file.ts', diff }] });
+      await f.drain();
+      const last = f.telegram.sent().at(-1)!;
+      assert.match(messageBody(last), new RegExp(diff.slice(1), 'u'));
+      const buttons = array(object(last.reply_markup).inline_keyboard).flatMap(array).map(object);
+      return string(buttons.find(b => b.text === 'Allow once')!.callback_data);
+    };
+    const old = await patch('+INITIAL');
+    const latest = await patch('+CORRECTED');
+    assert.equal(await patch('+CORRECTED'), latest);
+    await f.bridge.update(click(1, old));
+    assert.equal(f.codex.writes.length, 0);
+    await f.bridge.update(click(2, latest));
+    await f.bridge.update(click(3, latest));
+    assert.equal(f.codex.writes.length, 1);
+    assert.deepEqual(f.codex.writes[0]!.params.result, { decision: 'accept' });
+  } finally { f.close(); }
+});
+
+test('an empty diff cannot authorize a file update or a fabricated positive callback', async () => {
+  const f = await fixture();
+  try {
+    f.codex.pending.add('empty');
+    await f.bridge.request({ id: 'empty', method: 'item/fileChange/requestApproval', params: {
+      threadId: 'thread-a', itemId: 'item', turnId: 'turn',
+      changes: [{ path: 'file.ts', kind: { type: 'update' }, diff: '' }] } });
+    await f.drain();
+    const buttons = array(object(f.telegram.sent().at(-1)!.reply_markup).inline_keyboard).flatMap(array).map(object);
+    assert.deepEqual(buttons.map(b => b.text), ['Decline']);
+    await f.bridge.update(click(1, string(buttons[0]!.callback_data).replace(/:d$/u, ':a')));
+    assert.equal(f.codex.writes.length, 0);
+  } finally { f.close(); }
+});
+
+test('oversized file changes only offer advertised safe decisions', async () => {
+  const f = await fixture();
+  try {
+    f.codex.pending.add('large');
+    await f.bridge.request({ id: 'large', method: 'item/fileChange/requestApproval', params: {
+      threadId: 'thread-a', itemId: 'item', turnId: 'turn', availableDecisions: ['accept', 'cancel'],
+      changes: [{ path: 'large.ts', diff: '+'.repeat(1024 * 1024) }] } });
+    await f.drain();
+    const last = f.telegram.sent().at(-1)!;
+    assert.match(messageBody(last), /1 MiB/u);
+    const buttons = array(object(last.reply_markup).inline_keyboard).flatMap(array).map(object);
+    assert.deepEqual(buttons.map(b => b.text), ['Cancel turn']);
+    await f.bridge.update(click(1, string(buttons[0]!.callback_data)));
+    assert.deepEqual(f.codex.writes[0]!.params.result, { decision: 'cancel' });
+  } finally { f.close(); }
+});
+
+test('/approvals distinguishes a native wait without a replayed request from an idle session', async () => {
+  const f = await fixture();
+  try {
+    const read = f.codex.read.bind(f.codex);
+    f.codex.read = async id => ({ ...await read(id), status: { type: 'active', activeFlags: ['waitingOnApproval'] } });
+    await f.bridge.update(message(1, 101, '/approvals')); await f.drain();
+    assert.match(messageBody(f.telegram.sent().at(-1)!), /waiting.*\/approvals.*\/stop/su);
+    assert.deepEqual(f.codex.writes, []);
+  } finally { f.close(); }
+});
+
+test('file approval without a live request cannot offer decisions', async () => {
   const f = await fixture();
   try {
     await f.bridge.request({ id: 'r1', method: 'item/fileChange/requestApproval', params: { threadId: 'thread-a', itemId: 'change1' } });

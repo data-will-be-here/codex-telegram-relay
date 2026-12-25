@@ -5,6 +5,8 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { allowedSessionDirectory, newSessionDefaults, type Config } from './config.js';
 import { RpcError } from './codex.js';
+import { describeDefaults, DefaultsError, validateDefaults, verifyDefaults } from './session-defaults.js';
+import { needsConfirmation, permissionLabel } from './permission-picker.js';
 import { ClearSettingsError } from './clear-settings.js';
 import { TelegramError } from './telegram.js';
 import { State, type NewSessionOperation, type NewSessionPhase, type TopicOperation } from './state.js';
@@ -136,15 +138,16 @@ export class NewSessions {
     if (this.state.newSessions([...active, 'selecting']).length >= 64) {
       this.notice(topicId, 'Too many open menus or pending session creations. Complete them and retry /new.'); return;
     }
+    const selected = this.state.sessionDefaults(this.config.ownerId);
+    const preferences = selected.model || selected.permissions ? { defaults: selected, defaultsOwner: this.config.ownerId } : {};
     if (project) {
       const id = randomUUID();
       const createDirectory = !existsSync(project);
       const op: NewSessionOperation = { id, status: 'selecting', topicId, menuKey: `notice/new-menu/${id}`, token: randomBytes(16).toString('hex'),
         expires: Date.now() + LIFETIME, choices: [{ cwd: project, label: createDirectory ? 'Create folder and open' : 'Open session', kind: 'project' }],
-        page: 0, topicFirst: true, explicitProject: true, createDirectory, kind: 'project', root: project, cwd: project };
+        ...preferences, page: 0, topicFirst: true, explicitProject: true, createDirectory, kind: 'project', root: project, cwd: project };
       this.state.createNewSession(op);
-      this.state.enqueueOwnerNotice(op.menuKey, topicId, createDirectory ? `The folder does not exist:\n${project}\n\nCreate it and open a session here?` :
-        `Open a session in this folder?\n${project}`, this.keyboard(op)); return;
+      this.state.enqueueOwnerNotice(op.menuKey, topicId, this.selectionText(op), this.keyboard(op)); return;
     }
     const choices: NewSessionOperation['choices'] = [];
     const scratch = this.config.newSessions?.scratchRoot;
@@ -161,11 +164,18 @@ export class NewSessions {
     if (!choices.length) { this.notice(topicId, 'Could not prepare a directory for the new conversation. Check access to the relay workspace locally and retry /new.'); return; }
     const id = randomUUID();
     const op: NewSessionOperation = { id, status: 'selecting', topicId, menuKey: `notice/new-menu/${id}`, token: randomBytes(16).toString('hex'),
-      expires: Date.now() + LIFETIME, choices, page: 0, topicFirst: true };
+      ...preferences, expires: Date.now() + LIFETIME, choices, page: 0, topicFirst: true };
     this.state.createNewSession(op);
-    const prompt = 'Where should the new conversation start?\nOr send /new followed by a project folder path (Windows: D:/code/project; macOS: ~/code/project).';
+    const prompt = this.selectionText(op);
     if (this.screens) this.screens.enqueue(op.menuKey, topicId, prompt, this.keyboard(op), { kind: 'menu', title: 'New conversation', editable: true }, true);
     else this.state.enqueueOwnerNotice(op.menuKey, topicId, prompt, this.keyboard(op));
+  }
+
+  private selectionText(op: NewSessionOperation): string {
+    const title = op.explicitProject ? op.createDirectory ? `The folder does not exist:\n${op.cwd}\n\nCreate it and open a session here?` :
+      `Open a session in this folder?\n${op.cwd}` :
+      'Where should the new conversation start?\nOr send /new followed by a project folder path (Windows: D:/code/project; macOS: ~/code/project).';
+    return title + describeDefaults(op.defaults);
   }
 
   private keyboard(op: NewSessionOperation): Json {
@@ -175,12 +185,13 @@ export class NewSessions {
     if (op.page > 0) navigation.push({ text: '←', callback_data: `n:${op.token}:p${op.page - 1}` });
     if ((op.page + 1) * PAGE < op.choices.length) navigation.push({ text: '→', callback_data: `n:${op.token}:p${op.page + 1}` });
     if (navigation.length) rows.push(navigation);
+    if (op.defaults?.model || op.defaults?.permissions) rows.push([{ text: 'Use project defaults this time', callback_data: `n:${op.token}:d` }]);
     rows.push([{ text: 'Cancel', callback_data: `n:${op.token}:x` }]);
     return { inline_keyboard: rows };
   }
 
   async callback(callback: Json, message: Json, topicId: number | null): Promise<'bind' | void> {
-    const match = /^n:([a-f0-9]{32}):(x|p\d+|\d+|[rbx]\d+)$/u.exec(string(callback.data));
+    const match = /^n:([a-f0-9]{32}):(x|d|confirm|p\d+|\d+|[rbx]\d+)$/u.exec(string(callback.data));
     const op = match ? this.state.findNewSession('token', match[1]!) : undefined;
     const messageId = integer(message.message_id);
     const sourceMessage = !!messageId && messageId > 0 && op && (this.state.promptMessage(op.menuKey) === messageId ||
@@ -204,22 +215,51 @@ export class NewSessions {
     }
     if (op.status !== 'selecting') { await this.ack(callback, op.status === 'ready' ? 'The session has already been created.' : 'This selection has already been processed.'); return; }
     await this.ack(callback);
+    if (this.state.newSession(op.id)?.token !== op.token || op.defaults && op.defaultsOwner !== this.config.ownerId) return;
     if (action === 'x') {
       if (this.state.changeNewSession(op.id, 'selecting', { status: 'cancelled' })) await this.edit(op, 'Creation cancelled.');
       return;
     }
+    if (action === 'd' && op.defaults && op.confirmChoice === undefined) {
+      const next = this.state.changeNewSession(op.id, 'selecting', { defaults: {}, token: randomBytes(16).toString('hex') });
+      if (next) {
+        if (!await this.edit(next, this.selectionText(next) + '\nUsing Codex project defaults.', this.keyboard(next))) this.notice(topicId, 'Could not refresh the menu. Retry /new.');
+      }
+      return;
+    }
+    if ((op.confirmChoice !== undefined) !== (action === 'confirm')) return;
     if (action.startsWith('p')) {
       const page = Number(action.slice(1));
       if (!Number.isSafeInteger(page) || page < 0 || page * PAGE >= op.choices.length) return;
       const next = this.state.changeNewSession(op.id, 'selecting', { page });
-      if (next) await this.edit(next, 'Where should the new conversation start?', this.keyboard(next));
+      if (next) await this.edit(next, this.selectionText(next), this.keyboard(next));
       return;
     }
-    const choice = op.choices[Number(action)];
+    const index = op.confirmChoice ?? Number(action);
+    const choice = op.choices[index];
     if (!choice || this.config.newSessions?.enabled === false || !(op.explicitProject ? this.explicitProjectAllowed(choice.cwd, op.createDirectory === true) : this.choiceAllowed(choice.cwd, choice.kind))) {
       await this.edit(op, 'This directory is no longer allowed. Send /new.'); return;
     }
-    const next = this.state.changeNewSession(op.id, 'selecting', { status: 'preparing', choices: [], kind: choice.kind, root: choice.cwd,
+    // An explicit empty override skips saved settings for this operation only.
+    if ((!op.defaults || op.defaults.model || op.defaults.permissions) &&
+        JSON.stringify(op.defaults ?? {}) !== JSON.stringify(this.state.sessionDefaults(this.config.ownerId))) {
+      this.state.changeNewSession(op.id, 'selecting', { status: 'cancelled' });
+      await this.edit(op, 'Your saved settings changed. Send /new to review them.'); return;
+    }
+    const profile = op.defaults?.permissions;
+    if (profile && needsConfirmation(profile) && action !== 'confirm') {
+      const token = randomBytes(16).toString('hex');
+      const next = this.state.changeNewSession(op.id, 'selecting', { confirmChoice: index, token });
+      const full = profile.permissions === ':danger-full-access';
+      const warning = full ? 'Full Access allows changes outside the project and network commands without approval prompts.' :
+        'This custom profile uses the access rules of the selected project.';
+      if (next && !await this.edit(next, `Open ${choice.label} in ${choice.cwd}?${describeDefaults(op.defaults)}\n\n${warning}`, {
+        inline_keyboard: [[{ text: 'Enable ' + permissionLabel(profile), callback_data: `n:${token}:confirm` }],
+          [{ text: 'Cancel', callback_data: `n:${token}:x` }]],
+      })) this.notice(topicId, 'Could not display the confirmation. Retry /new.');
+      return;
+    }
+    const next = this.state.changeNewSession(op.id, 'selecting', { status: 'preparing', permissionConfirmed: action === 'confirm', choices: [], kind: choice.kind, root: choice.cwd,
       cwd: choice.kind === 'scratch' ? join(choice.cwd, op.id) : choice.cwd, topicFirst: op.topicFirst ?? true });
     if (next) await this.edit(next, next.topicFirst ? 'Creating Telegram topic…' : 'Creating session…');
   }
@@ -285,7 +325,8 @@ export class NewSessions {
     if (!messageId) return false;
     if (this.screens && this.state.screen(op.menuKey)) {
       try {
-        const menuKey = await this.screens.edit(op.menuKey, op.topicId, text, markup, { kind: 'menu', title: 'New conversation', editable: true });
+        const menuKey = await this.screens.edit(op.menuKey, op.topicId, text, markup, { kind: 'menu', title: 'New conversation', editable: true,
+          ...(op.confirmChoice !== undefined && op.status === 'selecting' ? { caption: text } : {}) });
         if (menuKey !== op.menuKey) { this.state.changeNewSession(op.id, op.status, { menuKey }); op.menuKey = menuKey; }
         return true;
       } catch { return false; }
@@ -434,7 +475,7 @@ export class NewSessions {
     }
     const current = await this.codex.captureClearSettings(op.reset.threadId, op.reset.cwd);
     if (current.fingerprint !== op.clearSettings.fingerprint || !this.codex.clearSettingsCurrent(op.reset.threadId, op.clearSettings)) {
-      throw new ClearSettingsError('Permissions changed during /clear. Restore the selected permissions before retrying; the original session was preserved.');
+      throw new ClearSettingsError('Settings changed during /clear. Restore the selected settings before retrying; the original session was preserved.');
     }
   }
 
@@ -472,6 +513,11 @@ export class NewSessions {
         }
         if (op.kind === 'scratch' && !op.reset) { if (!existsSync(op.cwd!)) mkdirSync(op.cwd!, { mode: 0o700 }); if (!this.operationAllowed(op)) throw new Error('The working directory changed.'); }
         if (this.closed) return;
+        if (op.defaults && !op.reset) {
+          if (op.defaultsOwner !== this.config.ownerId) throw new DefaultsError('The owner of the saved settings changed.');
+          await validateDefaults(this.codex, op.cwd!, op.defaults, op.permissionConfirmed === true);
+          if (this.closed || !this.operationAllowed(op)) return;
+        }
         if (op.topicFirst && !op.reset) {
           const prepared = await this.prepareTopic(op);
           if (!prepared) return;
@@ -487,9 +533,10 @@ export class NewSessions {
         }
         save({ status: 'starting' });
         let thread: Json;
-        try { thread = await this.codex.createThread!(op.cwd!, MARKER + op.id, op.reset ? 'clear' : undefined, op.clearSettings); }
+        try { thread = await this.codex.createThread!(op.cwd!, MARKER + op.id, op.reset ? 'clear' : undefined, op.clearSettings, op.defaults); }
         catch (error) {
           if (error instanceof RpcError && !error.uncertain && !this.state.newSession(op.id)?.threadId) {
+            if (op.defaults?.model || op.defaults?.permissions) throw new DefaultsError('Codex rejected session creation with the saved settings.');
             save({ status: 'failed', error: 'Codex rejected session creation.' }); throw error;
           }
           save({ status: 'uncertain', retryAt: Date.now() + 15_000 }); await this.reportUnknown(op); return;
@@ -541,6 +588,11 @@ export class NewSessions {
               !this.codex.clearSettingsCurrent(op.reset.threadId, op.clearSettings)) throw new ClearSettingsError('Permissions or access changed before switching. The original session was preserved.');
           this.state.resetTopic(op);
         }
+        if (!op.reset && op.defaults && (op.defaults.model || op.defaults.permissions) && !this.state.binding(op.threadId!)) {
+          const attached = await this.codex.attach(op.threadId!); this.verify(attached, op);
+          if (this.closed || !this.operationAllowed(op) || op.defaultsOwner !== this.config.ownerId) throw new DefaultsError('The session is no longer eligible.');
+          verifyDefaults(this.codex.permissionState?.(op.threadId!), op.cwd!, op.defaults);
+        }
         if (op.targetTopic && !this.state.binding(op.threadId!)) {
           if (this.topicOccupied(op.targetTopic, op.id)) throw new Error('The confirmed topic is now bound or reserved by another session.');
           this.state.installTopic(op.threadId!, op.targetTopic, op.cwd!, op.topicTitle!);
@@ -552,12 +604,18 @@ export class NewSessions {
           save({ retryAt: topic?.status === 'retry' ? topic.retryAt : Date.now() + 10_000 }); return;
         }
         await this.connected(binding);
-        this.state.enqueue(`new-ready/${op.id}`, binding.topicId, op.reset ? `Fresh conversation started.\nSession: ${binding.threadId}\n\nTelegram history and selected permissions are preserved. An open terminal remains on the previous session. Model settings use this project's Codex defaults. Send the first task.` :
+        this.state.enqueue(`new-ready/${op.id}`, binding.topicId, op.reset ? `Fresh conversation started.\nSession: ${binding.threadId}\n\nTelegram history and selected permissions are preserved. Model settings are preserved. An open terminal remains on the previous session. Send the first task.` :
           op.kind === 'scratch' ? 'New conversation without a project. Send a question or task.' : 'Session created. Send the first task.');
         save({ status: 'ready', retryAt: 0 });
         if (!op.reset) await this.edit(op, `Session created: ${binding.title}. Open the new topic and send the first task.`);
       }
     } catch (error) {
+      if (error instanceof DefaultsError) {
+        save({ status: 'failed', error: error.message });
+        const text = error.message + (op.threadId ? ` Session ${op.threadId} was saved. No task was sent.` : ' No session started.') +
+          ' Choose /model or /permissions in a connected topic, or select project defaults in /new.';
+        this.notice(op.topicId, text); await this.edit(op, text); return;
+      }
       if (error instanceof ClearSettingsError && op.reset && this.state.binding(op.reset.threadId)) {
         save({ status: 'failed', error: error.message });
         this.state.enqueueOwnerNotice(`notice/clear-settings/${op.id}`, op.topicId, error.message +

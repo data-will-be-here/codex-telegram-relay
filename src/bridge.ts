@@ -4,7 +4,7 @@ import { allowedSessionDirectory, type Config } from './config.js';
 import { FirstMessageRequiredError, isMissingThread, RpcError } from './codex.js';
 import { Drafts } from './drafts.js';
 import { commandHelp } from './commands.js';
-import { State, type ApprovalCard } from './state.js';
+import { State, FILE_TOO_LARGE, fileReviewError, type ApprovalCard } from './state.js';
 import { Topics } from './topics.js';
 import { TopicRenames } from './topic-renames.js';
 import { Attachments, AttachmentError } from './attachments.js';
@@ -32,6 +32,7 @@ interface Prompt {
   mcp?: McpReview;
   submittingMcp?: boolean;
   approval?: ApprovalCard;
+  missingDiff?: boolean;
   approvalMarkup?: Json;
   refreshAfter?: number;
   refreshAttempts?: number;
@@ -649,13 +650,25 @@ export class Bridge {
       }
       return;
     }
-    if (method === 'item/started' && object(params.item).type === 'fileChange') {
-      if (!await this.requestRoute(threadId)) return;
-      const item = object(params.item);
+    const patch = method === 'item/fileChange/patchUpdated';
+    if (patch || method === 'item/started' && object(params.item).type === 'fileChange') {
+      const item = patch ? { id: params.itemId, changes: params.changes } : object(params.item);
+      const itemId = string(item.id), turnId = string(params.turnId);
+      if (!itemId || !await this.requestRoute(threadId)) return;
       const changes = array(item.changes);
-      if (changes.length && JSON.stringify(changes).length <= 18_000) {
+      if (turnId) {
+        if (!this.state.saveFileProposal(threadId, turnId, itemId, changes, undefined, patch)) return;
+        for (const prompt of [...this.prompts.values()]) {
+          const { request } = prompt;
+          if (request.method !== 'item/fileChange/requestApproval' || request.params.threadId !== threadId ||
+              request.params.turnId !== turnId || request.params.itemId !== itemId || !this.pending(prompt)) continue;
+          await this.clearPrompt(prompt);
+          if (!this.closed && this.codex.hasRequest(request.id)) await this.request(request);
+        }
+      } else if (!patch && !fileReviewError(changes)) {
+        // Legacy events have no turn ID. Keep them on this connection only.
         if (this.fileChanges.size >= 128) this.fileChanges.delete(this.fileChanges.keys().next().value!);
-        this.fileChanges.set(`${threadId}/${string(item.id)}`, changes);
+        this.fileChanges.set(`${threadId}/${itemId}`, changes);
       }
       return;
     }
@@ -756,14 +769,42 @@ export class Bridge {
     await this.clearTurnPrompts(binding.threadId, turnId);
   }
 
-  async request(request: RpcRequest): Promise<void> {
+  private async fileReview(request: RpcRequest): Promise<{ changes?: unknown[]; reason?: string }> {
+    const thread = string(request.params.threadId), turn = string(request.params.turnId), item = string(request.params.itemId);
+    const identity = approvalIdentity(request);
+    const direct = array(request.params.changes);
+    const legacy = this.fileChanges.get(`${thread}/${item}`);
+    this.fileChanges.delete(`${thread}/${item}`);
+    const supplied = direct.length ? direct : legacy;
+    if (!turn || !item) {
+      if (!supplied) return {};
+      const reason = fileReviewError(supplied);
+      return reason ? { reason } : { changes: supplied };
+    }
+    if (supplied) this.state.saveFileProposal(thread, turn, item, supplied, identity);
+    const saved = this.state.fileProposal(thread, turn, item, identity);
+    if (saved.changes || saved.reason === FILE_TOO_LARGE) return saved;
+    try {
+      const items = await (this.codex.recentTurnItems?.(thread, turn) ??
+        this.codex.turns(thread, 2500).then(turns => array(turns.find(t => t.id === turn && t.status === 'inProgress')?.items).map(object)));
+      const matches = items.filter(i => i.type === 'fileChange' && i.id === item);
+      if (matches.length === 1 && this.codex.hasRequest(request.id)) {
+        this.state.saveFileProposal(thread, turn, item, array(matches[0]!.changes), identity);
+        return this.state.fileProposal(thread, turn, item, identity);
+      }
+    } catch { return { reason: 'Could not read the proposal from Codex.' }; }
+    return saved;
+  }
+
+  async request(request: RpcRequest, retryFile = false): Promise<void> {
     const route = await this.requestRoute(string(request.params.threadId));
     if (!route) return;
     const { binding, agent } = route;
-    const existing = [...this.prompts.values()].find(p => p.request.id === request.id);
+    let existing = [...this.prompts.values()].find(p => p.request.id === request.id);
     if (existing) {
-      if (approvalIdentity(existing.request) === approvalIdentity(request)) return;
-      await this.clearPrompt(existing);
+      if (approvalIdentity(existing.request) === approvalIdentity(request)) {
+        if (!retryFile || !existing.missingDiff) return;
+      } else { await this.clearPrompt(existing); existing = undefined; }
     }
     if (agent && request.method !== MCP_ELICITATION && !request.method.endsWith('/requestApproval')) {
       this.attention(binding, request, `A subagent needs input in Codex. Check agent ${agent.threadId} in the terminal.`); return;
@@ -818,9 +859,30 @@ export class Bridge {
     }
     const detailsParams = { ...request.params };
     if (request.method === 'item/fileChange/requestApproval') {
-      const changes = array(request.params.changes).length ? array(request.params.changes) : this.fileChanges.get(`${string(request.params.threadId)}/${string(request.params.itemId)}`);
-      if (!changes?.length) { this.attention(binding, request, 'Review this file change in the terminal: its complete proposed diff is not available to the relay.'); return; }
-      detailsParams.proposedChanges = changes;
+      if (!this.codex.hasRequest(request.id)) {
+        this.attention(binding, request, 'The file request is no longer live. Use /approvals to check current requests.'); return;
+      }
+      const proposal = await this.fileReview(request);
+      if (this.closed || !this.codex.hasRequest(request.id) || !await this.promptAllowed(prompt) || !this.codex.hasRequest(request.id)) return;
+      if (existing && this.prompts.get(existing.token) !== existing) return;
+      if (!proposal.changes) {
+        if (existing?.missingDiff) { await this.recoverApproval(existing); return; }
+        prompt.missingDiff = true;
+        const reason = proposal.reason ?? 'No matching file change was found for this turn.';
+        const origin = agent ? `Agent ${agent.name} · ${agent.threadId}\n` : '';
+        const note = origin + `The complete proposed diff is not available. ${reason} Use /approvals to check again. Allow is disabled.`;
+        const decisions = request.params.availableDecisions;
+        if (!Array.isArray(decisions) || decisions.includes('decline')) prompt.options.set('d', { decision: 'decline' });
+        if (array(decisions).includes('cancel')) prompt.options.set('c', { decision: 'cancel' });
+        await this.registerApproval(prompt, note, key => this.state.enqueue(key, binding.topicId,
+          note + (prompt.options.size ? '' : ' Use /stop to interrupt this turn.'), this.approvalKeyboard(prompt)));
+        return;
+      }
+      if (existing?.missingDiff) {
+        await this.clearPrompt(existing);
+        if (!this.codex.hasRequest(request.id) || !await this.promptAllowed(prompt) || !this.codex.hasRequest(request.id)) return;
+      }
+      detailsParams.proposedChanges = proposal.changes;
     }
     const card = approvalMessage(request.method, detailsParams, agent);
     if (request.method === 'item/permissions/requestApproval') {
@@ -1014,7 +1076,7 @@ export class Bridge {
       if (error instanceof AttachmentError) { this.state.finish(id, 'rejected'); this.notice(topic, error.message); return; }
       if (error instanceof RpcError && !error.uncertain) { this.state.finish(id, 'rejected'); this.notice(topic, error.message + '\nNo instruction was accepted. You can retry after resolving this issue.'); return; }
       this.state.finish(id, 'uncertain');
-      this.notice(topic, '⚠️ Delivery could not be confirmed. Check the terminal before sending the same instruction again.');
+      this.notice(topic, '⚠️ Delivery could not be confirmed. Do not resend yet. After reconnection, check this topic for replies and use /approvals or /questions to check for pending requests. These checks cannot confirm delivery.');
       throw error;
     } finally { this.state.advance(id); }
     if (acceptedInput) await this.reactToInput(message);
@@ -1039,9 +1101,24 @@ export class Bridge {
     if (!text) return;
     if (/^\/approvals(?:\s|$)/u.test(text)) {
       if (text !== '/approvals' || topicId === null) { this.notice(topicId, 'Send /approvals without arguments inside a session topic.'); return; }
-      const pending = [...this.prompts.values()].filter(p => p.approval && p.options.size && p.binding.topicId === topicId && this.pending(p));
-      if (!pending.length) this.notice(topicId, 'No live approvals are available in this topic. A decision already submitted will not be submitted again.');
-      for (const prompt of pending) await this.recoverApproval(prompt);
+      const pending = [...this.prompts.values()].filter(p => p.approval && (p.options.size || p.missingDiff) && p.binding.topicId === topicId && this.pending(p));
+      if (!pending.length) {
+        const binding = this.state.topic(topicId);
+        if (binding) {
+          try {
+            const thread = await this.codex.read(binding.threadId, 2500);
+            if (this.allowed(string(thread.cwd), binding.threadId) && this.state.topic(topicId)?.threadId === binding.threadId &&
+                array(object(thread.status).activeFlags).includes('waitingOnApproval')) {
+              this.notice(topicId, 'Codex is waiting for approval, but no live request is available here. Retry /approvals after reconnection or use /stop to interrupt the turn. No decision was sent.'); return;
+            }
+          } catch { this.notice(topicId, 'Cannot verify approvals with Codex. Retry /approvals after reconnection.'); return; }
+        }
+        this.notice(topicId, 'No live approvals are available in this topic. A decision already submitted will not be submitted again.');
+      }
+      for (const prompt of pending) {
+        if (prompt.missingDiff && await this.promptAllowed(prompt) && this.pending(prompt)) await this.request(prompt.request, true);
+        else await this.recoverApproval(prompt);
+      }
       return;
     }
     if (/^\/(start|help)(?:\s|$)/u.test(text)) {
@@ -1074,7 +1151,7 @@ export class Bridge {
     if (text === '/sessions') {
       this.screen(topicId, 'Sessions', this.state.bindings().map(b => `${b.title}\n${b.threadId}\nSaved topic: #${b.topicId}${this.config.ignoredThreadIds?.includes(b.threadId) ? ' (ignored)' : this.state.archivedSession(b.threadId) ? ' (closed)' : this.attached.has(b.threadId) ? ' (connected)' : ' (not attached; saved binding only)'}`).join('\n\n') || 'No sessions attached. Open Codex in an eligible project and send its first prompt.'); return;
     }
-    if (text === '/status') { const runtime = this.codex.runtimeInfo?.(); this.screens.enqueue(`attention/status/${randomUUID()}`, topicId, `Connected sessions: ${this.attached.size}\nRelay: ${runtime?.relayVersion ?? 'unknown'}\nProxy: ${runtime?.proxyVersion ?? 'unknown'}\nDaemon: ${runtime?.daemonVersion ?? 'unknown'}\nAPI: ${runtime?.compatibility ?? 'unknown'}\nSession discovery: ${this.config.sessionScope === 'all' ? 'automatic (all projects)' : 'selected projects'}\nView for all topics: ${this.state.viewMode() === 'widgets' ? 'Widgets · experimental' : 'Classic'}\nMessage mode: ${this.state.messageMode()}\nLive previews: ${this.state.streamingEnabled() ? 'on' : 'off'}\nPending final answers: ${this.state.pendingFinalCount()}\nUncertain deliveries: ${this.state.uncertainCount()}\nTopics awaiting recovery: ${this.state.topicOperations().length}\nPermissions: inherited from Codex; /permissions explicitly changes this session’s settings.\nChecked: ${new Date().toISOString()}`, null, { kind: 'info', title: 'Relay status' }, true); return; }
+    if (text === '/status') { const runtime = this.codex.runtimeInfo?.(); this.screens.enqueue(`attention/status/${randomUUID()}`, topicId, `Connected sessions: ${this.attached.size}\nRelay: ${runtime?.relayVersion ?? 'unknown'}\nProxy: ${runtime?.proxyVersion ?? 'unknown'}\nDaemon: ${runtime?.daemonVersion ?? 'unknown'}\nAPI: ${runtime?.compatibility ?? 'unknown'}\nSession discovery: ${this.config.sessionScope === 'all' ? 'automatic (all projects)' : 'selected projects'}\nView for all topics: ${this.state.viewMode() === 'widgets' ? 'Widgets · experimental' : 'Classic'}\nMessage mode: ${this.state.messageMode()}\nLive previews: ${this.state.streamingEnabled() ? 'on' : 'off'}\nPending final answers: ${this.state.pendingFinalCount()}\nUncertain deliveries: ${this.state.uncertainCount()}\nTopics awaiting recovery: ${this.state.topicOperations().length}\nConfirmed /model and /permissions selections apply to this session and future /new conversations.\nChecked: ${new Date().toISOString()}`, null, { kind: 'info', title: 'Relay status' }, true); return; }
     if (/^\/stream(?:\s|$)/u.test(text)) {
       const [, mode, extra] = text.split(/\s+/u);
       if (extra || mode !== undefined && mode !== 'on' && mode !== 'off') { this.notice(topicId, 'Use /stream on or /stream off.'); return; }
@@ -1561,6 +1638,7 @@ export class Bridge {
 
   private async clearTurnPrompts(threadId: string, turnId: string): Promise<void> {
     if (!threadId || !turnId) return;
+    for (const key of this.fileChanges.keys()) if (key.startsWith(threadId + '/')) this.fileChanges.delete(key);
     this.state.resolveApprovalTurn(threadId, turnId);
     for (const prompt of [...this.prompts.values()]) {
       if (prompt.asyncCallId && prompt.binding.threadId === threadId && prompt.request.params.turnId === turnId &&

@@ -1,10 +1,11 @@
 import { isAbsolute, resolve } from 'node:path';
 import { object, string, type Json } from './types.js';
+import { builtinSandboxes } from './permission-settings.js';
 
 /** Permanent inability to preserve the selected access policy; retry must not fence the old topic. */
 export class ClearSettingsError extends Error {}
 
-/** A durable, permission-only selection. Model and global configuration are not copied. */
+/** Only the source session supplies /clear settings. Never inherit another topic’s /new defaults. */
 export interface ClearSettingsSnapshot {
   version: 1;
   settings: Json;
@@ -43,8 +44,7 @@ export function captureClearSettingsSnapshot(native: Json, cwd: string): ClearSe
   const profile = object(native.activePermissionProfile);
   const id = string(profile.id);
   const sandbox = structuredClone(object(native.sandboxPolicy ?? native.sandbox));
-  const allowed = new Map([[':workspace', 'workspaceWrite'], [':read-only', 'readOnly'], [':danger-full-access', 'dangerFullAccess']]);
-  if (allowed.get(id) !== sandbox.type || profile.extends != null || !allowed.has(id)) {
+  if (!builtinSandboxes.has(id) || builtinSandboxes.get(id) !== sandbox.type || profile.extends != null) {
     throw new ClearSettingsError('This custom native permission profile cannot be transferred exactly; the original session was preserved.');
   }
   if (!['user', 'auto_review'].includes(String(native.approvalsReviewer))) {
@@ -71,6 +71,15 @@ export function captureClearSettingsSnapshot(native: Json, cwd: string): ClearSe
   }
   const settings: Json = { cwd: resolve(cwd), sandboxPolicy: sandbox, activePermissionProfile: { id, extends: null },
     approvalPolicy: policy, approvalsReviewer: native.approvalsReviewer, runtimeWorkspaceRoots: roots };
+  if (string(native.model)) {
+    const model = string(native.model);
+    const effort = string(native.reasoningEffort) || null;
+    const serviceTier = string(native.serviceTier) || 'default';
+    const modelProvider = string(native.modelProvider);
+    Object.assign(settings, { model, reasoningEffort: effort, serviceTier, ...(modelProvider ? { modelProvider } : {}) });
+    Object.assign(start, { model, serviceTier, allowProviderModelFallback: false, ...(modelProvider ? { modelProvider } : {}) });
+    if (effort) start.config = { ...object(start.config), model_reasoning_effort: effort };
+  }
   return { version: 1, settings, start, fingerprint: canonical(settings) };
 }
 

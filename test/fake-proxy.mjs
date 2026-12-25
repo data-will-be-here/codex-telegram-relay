@@ -60,7 +60,8 @@ wss.on('connection', ws => ws.on('message', bytes => {
       const settings = currentPermissions(message.params.threadId);
       if (message.params.permissions) {
         settings.activePermissionProfile = { id: message.params.permissions };
-        settings.sandboxPolicy = { type: message.params.permissions === ':danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' };
+        settings.sandboxPolicy = { type: message.params.permissions === ':danger-full-access' ? 'dangerFullAccess' :
+          message.params.permissions === ':read-only' ? 'readOnly' : 'workspaceWrite' };
       }
       if (message.params.approvalPolicy) settings.approvalPolicy = message.params.approvalPolicy;
       if (message.params.approvalsReviewer) settings.approvalsReviewer = message.params.approvalsReviewer;
@@ -74,7 +75,12 @@ wss.on('connection', ws => ws.on('message', bytes => {
   }
   if (message.method === 'test/models') modelPages = message.params.pages;
   if (message.method === 'model/list') result = modelPages.find(p => p.cursor === (message.params.cursor ?? null))?.response ?? { data: [], nextCursor: null };
-  if (message.method === 'thread/settings/update' && message.params.model) modelSettings.set(message.params.threadId, message.params);
+  if (message.method === 'thread/settings/update' && message.params.model && !permissionAcknowledgementOnly) {
+    const { threadId, model, effort, serviceTier } = message.params;
+    modelSettings.set(threadId, message.params);
+    const settings = Object.assign(currentPermissions(threadId), { model, effort, serviceTier });
+    ws.send(JSON.stringify({ method: 'thread/settings/updated', params: { threadId, threadSettings: settings } }));
+  }
   if (message.method === 'test/discovery') discoveryThreads = message.params.threads;
   if (message.method === 'test/waiting') waitingThreads.add(message.params.threadId);
   if (message.method === 'test/historyError') historyErrors.set(message.params.threadId, message.params.message);

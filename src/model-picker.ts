@@ -31,6 +31,12 @@ function choices(model: Model): { text: string; settings: ModelSettings }[] {
   })));
 }
 
+export async function modelAvailable(codex: Codex, settings: ModelSettings): Promise<boolean> {
+  const matches = (await codex.models()).filter(m => m.hidden !== true && m.model === settings.model);
+  return matches.length === 1 && choices({ id: settings.model, name: settings.model, raw: matches[0]! })
+    .some(c => c.settings.effort === settings.effort && c.settings.serviceTier === settings.serviceTier);
+}
+
 /** Native catalogs and topic-scoped controls; opening the picker never changes session settings. */
 export class ModelPicker {
   private menus = new Map<string, Menu>();
@@ -90,7 +96,8 @@ export class ModelPicker {
         menu.actions.clear(); menu.token = '';
         writing = true;
         await this.codex.updateSettings(menu.binding.threadId, action.settings);
-        await this.complete(menu, `Selected: ${fresh.name} · ${action.text}.\nSaved for all following requests in this session.${object(currentThread.status).type === 'active' ? '\nThe current response will finish with its previous settings.' : ''}`);
+        this.state.rememberSelection(this.ownerId, { model: action.settings });
+        await this.complete(menu, `Selected: ${fresh.name} · ${action.text}.\nSaved for all following requests in this session and as the default for /new.${object(currentThread.status).type === 'active' ? '\nThe current response will finish with its previous settings.' : ''}`);
         return 'done';
       }
       if (action.kind === 'model') { menu.selected = action.model; menu.page = 0; }
@@ -143,7 +150,7 @@ export class ModelPicker {
     footer.push(button(menu.selected ? 'Cancel' : 'Close', { kind: 'close' })); rows.push(footer);
     const current = [label(string(menu.thread.model)), label(string(menu.thread.reasoningEffort))].filter(Boolean).join(' · ');
     const text = menu.selected ? `Model: ${menu.selected.name}\nChoose reasoning effort and speed.${options.some(o => o.settings.serviceTier !== 'default') ? '\nFast modes may use more of your limits.' : ''}` :
-      `Choose a model for this session.${current ? `\nCurrent: ${current}` : ''}`;
+      `Choose a model for this session and future /new conversations.${current ? `\nCurrent: ${current}` : ''}`;
     return { text: text + (pages > 1 ? `\nPage ${menu.page + 1}/${pages}` : ''), markup: { inline_keyboard: rows } };
   }
 

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexClient, RpcError } from '../src/codex.js';
 import { findCodex } from '../src/config.js';
+import { verifyDefaults } from '../src/session-defaults.js';
 import { object, string, type Json } from '../src/types.js';
 import { temporary } from './helpers.js';
 
@@ -39,6 +40,22 @@ test('isolated native clear transfers effective permission presets and workspace
     });
     await rpc('initialize', { clientInfo: { name: 'relay_clear_qualification', version: '1' }, capabilities: { experimentalApi: true } });
     child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
+    const model = { model: 'gpt-5.4', effort: 'high', serviceTier: 'default' };
+    const defaults = { model, permissions: { permissions: ':read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' } as const };
+    const catalog = await native.creationPermissions(project);
+    assert.ok(catalog.profiles.some(p => p.id === ':read-only' && p.allowed));
+    const direct = await native.createThread(project, 'new-defaults-qualification', undefined, undefined, defaults);
+    const directId = string(direct.id);
+    await native.setThreadName(directId, 'New defaults qualification');
+    const selected = await native.captureClearSettings(directId, project);
+    verifyDefaults(native.permissionState(directId), project, defaults);
+    assert.equal(selected.settings.model, model.model);
+    assert.equal(selected.settings.reasoningEffort, model.effort);
+    assert.equal(selected.settings.serviceTier, model.serviceTier);
+    assert.equal(object(selected.settings.activePermissionProfile).id, ':read-only');
+    await native.updateSettings(directId, { ...model, effort: 'medium' });
+    assert.equal(native.permissionState(directId)?.reasoningEffort, 'medium');
+    await native.unsubscribe(directId);
     for (const [profile, reviewer] of [[':workspace', 'user'], [':workspace', 'auto_review'], [':danger-full-access', 'user'], [':read-only', 'user']]) {
       const source = object(object(await rpc('thread/start', { cwd: project, ephemeral: false, permissions: profile,
         approvalPolicy: profile === ':danger-full-access' ? 'never' : 'on-request', approvalsReviewer: reviewer,

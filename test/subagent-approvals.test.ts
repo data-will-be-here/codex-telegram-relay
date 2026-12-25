@@ -226,7 +226,9 @@ test('file approvals use the child diff without confusing an identical parent it
     await f.publish({ id: 'missing-file', method: 'item/fileChange/requestApproval', params: { threadId: 'child-agent', turnId: 'child-turn', itemId: 'unknown-item' } });
     await f.drain();
     assert.match(messageBody(f.telegram.sent().at(-1)!), /complete proposed diff is not available/u);
-    assert.equal(f.telegram.sent().at(-1)!.reply_markup, undefined);
+    const controls = JSON.stringify(f.telegram.sent().at(-1)!.reply_markup);
+    assert.match(controls, /Decline/u);
+    assert.doesNotMatch(controls, /Allow once/u);
   } finally { f.close(); }
 });
 

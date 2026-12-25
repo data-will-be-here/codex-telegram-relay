@@ -54,6 +54,31 @@ test('unrecognized access schemas retain full review instead of silently hiding 
   ]) assert.equal(approvalOverview('item/commandExecution/requestApproval', { command: 'npm test', ...extra }, '/project'), undefined);
 });
 
+test('a large file proposal survives restart before native replay and remains readable in Details', async () => {
+  const f = await fixture();
+  try {
+    const diff = '+long line\n'.repeat(2400) + '+END-OF-PROPOSAL';
+    const params = { threadId: 'thread-a', turnId: 'turn', itemId: 'item' };
+    await f.bridge.notification('item/started', { ...params, item: { type: 'fileChange', id: 'item', changes: [{ path: 'file.ts', diff }] } });
+    f.codex.pending.add('review');
+    f.bridge.close(); f.state.close();
+    const reopened = new State(f.state.home);
+    const bridge = new Bridge(f.bridge.config, reopened, f.codex, f.telegram);
+    const outbox = new Outbox(reopened, f.telegram, bridge.config, 0);
+    const drain = async () => { while (await outbox.flushOne()) { /* Drain recovered deliveries. */ } };
+    try {
+      await bridge.discover();
+      await bridge.request({ id: 'review', method: 'item/fileChange/requestApproval', params });
+      await drain();
+      const details = controls(f).find(b => b.text === 'Details');
+      assert.ok(details, 'Large proposals must have a Details button');
+      await bridge.update(tap(1, details, f.telegram.message)); await drain();
+      assert.ok(f.telegram.sent().slice(1).some(m => string(m.text).includes('END-OF-PROPOSAL')));
+      assert.deepEqual(f.codex.writes, []);
+    } finally { bridge.close(); reopened.close(); }
+  } finally { f.close(); }
+});
+
 test('a long file diff has one primary widget, on-demand complete details and reconnect-stable disclosure deduplication', async () => {
   const f = await fixture();
   try {

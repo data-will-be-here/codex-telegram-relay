@@ -9,8 +9,8 @@ import { type ClearSettingsSnapshot } from '../src/clear-settings.js';
 import { Outbox, TelegramError } from '../src/telegram.js';
 import { State } from '../src/state.js';
 import { allowedSessionDirectory, type Config } from '../src/config.js';
-import { object, string, type Json } from '../src/types.js';
-import { FakeCodex, FakeTelegram, message, temporary } from './helpers.js';
+import { array, object, string, type Json, type SessionDefaults } from '../src/types.js';
+import { click, FakeCodex, FakeTelegram, message, temporary } from './helpers.js';
 
 class Native extends FakeCodex {
   threads = new Map<string, Json>();
@@ -19,7 +19,10 @@ class Native extends FakeCodex {
   releases: string[] = [];
   loseRelease = false;
   loseStart = false; rejectStart = false; loseName = false;
-  async createThread(cwd: string, marker: string, _source?: 'clear', settings?: ClearSettingsSnapshot): Promise<Json> {
+  async creationPermissions() {
+    return { settings: {}, profiles: this.permissionProfiles, requirements: this.permissionRequirements, autoReview: this.autoReview };
+  }
+  async createThread(cwd: string, marker: string, _source?: 'clear', settings?: ClearSettingsSnapshot, defaults?: SessionDefaults): Promise<Json> {
     this.starts++;
     if (this.rejectStart) throw new RpcError('Rejected', false);
     const id = `new-thread-${this.starts}`;
@@ -28,6 +31,14 @@ class Native extends FakeCodex {
     if (settings) { this.clearSettings.push(structuredClone(settings)); this.permissionStates.set(id, structuredClone(settings.settings)); }
     this.sessions.push({ id, cwd, name: '', status: 'idle', threadSource: marker });
     if (!settings) await this.permissionCatalog(id, cwd);
+    const current = this.permissionStates.get(id)!;
+    if (defaults?.model) Object.assign(current, { model: defaults.model.model, reasoningEffort: defaults.model.effort, serviceTier: defaults.model.serviceTier });
+    if (defaults?.permissions) {
+      const p = defaults.permissions;
+      current.activePermissionProfile = { id: p.permissions };
+      current.sandboxPolicy = { type: p.permissions === ':read-only' ? 'readOnly' : p.permissions === ':danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' };
+      current.approvalPolicy = p.approvalPolicy; current.approvalsReviewer = p.approvalsReviewer;
+    }
     if (this.loseStart) throw new RpcError('Response lost', true);
     return thread;
   }
@@ -84,6 +95,124 @@ function setup(automatic = false, legacy = false) {
     close: () => { bridge.close(); state.close(); temp.close(); } };
 }
 
+async function press(f: ReturnType<typeof setup>, topic: number, id: number, label: string) {
+  const menu = f.telegram.calls.filter(c => ['editMessageText', 'sendMessage'].includes(c.method)).at(-1)!.params;
+  const button = array(object(menu.reply_markup).inline_keyboard).flatMap(row => array(row).map(object)).find(b => string(b.text).includes(label));
+  assert.ok(button, label);
+  const event = click(id, string(button.callback_data), topic);
+  object(object(event.callback_query).message).message_id = f.telegram.message;
+  await f.bridge.update(event); await f.drain();
+}
+
+test('the last explicit model and permission selections are visible together in /new across projects', async () => {
+  const f = setup();
+  try {
+    const { topicId } = await originalSession(f);
+    f.native.modelCatalog = [{ model: 'chosen-model', supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+      serviceTiers: [{ id: 'priority', name: 'Fast' }] }];
+    await f.bridge.update(message(1, topicId, '/model')); await f.drain();
+    await press(f, topicId, 2, 'chosen-model'); await press(f, topicId, 3, 'High · Fast');
+    await f.bridge.update(message(4, topicId, '/permissions')); await f.drain();
+    await press(f, topicId, 5, 'Read Only');
+    const op = await f.open(topicId);
+    const menu = string(f.telegram.sent().at(-1)!.text);
+    assert.match(menu, /chosen-model.*high.*priority/u);
+    assert.match(menu, /Read Only/u);
+    await f.choose(0); await f.bridge.workNewSession();
+    const created = f.state.newSession(op.id)!;
+    assert.equal(created.status, 'ready');
+    const settings = f.native.permissionState(created.threadId!)!;
+    assert.equal(settings.model, 'chosen-model');
+    assert.equal(settings.reasoningEffort, 'high');
+    assert.equal(settings.serviceTier, 'priority');
+    assert.equal(object(settings.activePermissionProfile).id, ':read-only');
+    assert.deepEqual(settings.runtimeWorkspaceRoots, [created.cwd]);
+  } finally { f.close(); }
+});
+
+test('Full Access persists across restarts but each /new requires its own confirmed target', async () => {
+  const f = setup();
+  try {
+    const { topicId } = await originalSession(f);
+    await f.bridge.update(message(1, topicId, '/permissions')); await f.drain();
+    await press(f, topicId, 2, 'Full Access');
+    assert.deepEqual(f.state.sessionDefaults(42), {});
+    await press(f, topicId, 3, 'Enable Full Access');
+    const op = await f.open(topicId);
+    const old = await f.choose(1);
+    await f.bridge.workNewSession();
+    assert.equal(f.native.starts, 0);
+    const confirm = f.telegram.calls.filter(c => c.method === 'editMessageText').at(-1)!.params;
+    assert.match(string(confirm.text), /outside the project/u);
+    await f.bridge.update({ ...old, update_id: 205 });
+    await press(f, topicId, 206, 'Enable Full Access');
+    await f.bridge.workNewSession();
+    const id = f.state.newSession(op.id)!.threadId!;
+    assert.equal(f.native.permissionState(id)?.approvalPolicy, 'never');
+    await f.open(topicId); await f.choose(1, 210); await f.bridge.workNewSession();
+    assert.equal(f.native.starts, 1);
+  } finally { f.bridge.close(); f.state.close(); }
+  try {
+    const reopened = new State(f.state.home);
+    try {
+      assert.equal(reopened.sessionDefaults(42).permissions?.permissions, ':danger-full-access');
+      assert.deepEqual(reopened.sessionDefaults(43), {});
+    } finally { reopened.close(); }
+  } finally { f.remove(); }
+});
+
+test('a /new menu cannot silently reuse permissions superseded in another topic', async () => {
+  const f = setup();
+  try {
+    f.state.rememberSelection(42, { permissions: { permissions: ':workspace', approvalPolicy: 'on-request', approvalsReviewer: 'user' } });
+    const first = await f.open();
+    f.state.rememberSelection(42, { permissions: { permissions: ':read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' } });
+    await f.choose(1); await f.bridge.workNewSession();
+    assert.equal(f.state.newSession(first.id)!.status, 'cancelled');
+    assert.equal(f.native.starts, 0);
+  } finally { f.close(); }
+});
+
+test('a different applied profile leaves the saved native session unbound even after discovery', async () => {
+  const f = setup();
+  try {
+    f.state.rememberSelection(42, { permissions: { permissions: ':read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' } });
+    const create = f.native.createThread.bind(f.native);
+    f.native.createThread = async (...args) => {
+      const thread = await create(...args);
+      // The profile name alone is insufficient if the effective sandbox is broader.
+      f.native.permissionStates.get(string(thread.id))!.sandboxPolicy = { type: 'dangerFullAccess' };
+      return thread;
+    };
+    const op = await f.open();
+    await f.choose(1); await f.bridge.workNewSession(); await f.bridge.discover(); await f.drain();
+    const saved = f.state.newSession(op.id)!;
+    assert.equal(saved.status, 'failed');
+    assert.ok(saved.threadId);
+    assert.equal(f.state.binding(saved.threadId), undefined);
+    assert.equal(f.native.starts, 1);
+    assert.equal(f.native.writes.length, 0);
+    assert.match(string(f.telegram.sent().at(-1)?.text), /did not confirm.*project defaults/su);
+  } finally { f.close(); }
+});
+
+test('unavailable choices stop before creating a topic and can be skipped for just one /new', async () => {
+  const f = setup();
+  try {
+    const { topicId } = await originalSession(f);
+    f.state.rememberSelection(42, { model: { model: 'removed', serviceTier: 'default' } });
+    const first = await f.open(topicId);
+    await f.choose(1); await f.bridge.workNewSession(); await f.drain();
+    assert.equal(f.state.newSession(first.id)!.status, 'failed');
+    assert.equal(f.native.starts, 0); assert.equal(f.telegram.topic, 101);
+    const second = await f.open(topicId);
+    await press(f, topicId, 205, 'Use project defaults');
+    await f.choose(1, 206); await f.bridge.workNewSession();
+    assert.equal(f.state.newSession(second.id)!.status, 'ready');
+    assert.equal(f.state.sessionDefaults(42).model?.model, 'removed');
+  } finally { f.close(); }
+});
+
 test('/new from topic-less owner chat creates a persistent empty scratch session; first task uses the new topic', async () => {
   const f = setup();
   try {
@@ -123,6 +252,7 @@ test('/new with a quoted native project path asks before creating one empty sess
     f.config.sessionScope = 'all';
     const project = join(f.dir, 'another project'); mkdirSync(project);
     const roots = [...f.config.roots];
+    f.state.rememberSelection(42, { permissions: { permissions: ':read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' } });
     await f.bridge.update(message(301, 999, `/new "${project.replace(/\\/gu, '/')}/"`)); await f.drain();
     const op = f.state.newSessions().at(-1)!;
     assert.ok(op, 'the explicit path should create a durable operation');
@@ -136,6 +266,7 @@ test('/new with a quoted native project path asks before creating one empty sess
     const completed = f.state.newSession(op.id)!;
     assert.equal(completed.status, 'ready'); assert.equal(f.native.starts, 1);
     assert.equal(f.state.binding(completed.threadId!)!.cwd, realpathSync(project));
+    assert.equal(object(f.native.permissionState(completed.threadId!)?.activePermissionProfile).id, ':read-only');
     assert.equal(f.native.writes.length, 0); assert.deepEqual(f.config.roots, roots);
     await f.choose(0, 201); await f.bridge.workNewSession(); await f.bridge.discover();
     assert.equal(f.telegram.calls.filter(call => call.method === 'createForumTopic').length, 1);
@@ -880,12 +1011,14 @@ test('/clear retains the custom topic name and future discovery respects it', as
   } finally { f.close(); }
 });
 
-test('/clear preserves the effective permission policy without changing model settings or submitting a task', async () => {
+test('/clear transfers the source model, effort, service tier and permissions independently of /new', async () => {
   const f = setup();
   try {
     const old = await originalSession(f);
     await f.native.permissionCatalog(old.threadId, old.cwd);
     const settings = f.native.permissionStates.get(old.threadId)!;
+    f.state.rememberSelection(42, { model: { model: 'unrelated', serviceTier: 'default' } });
+    settings.reasoningEffort = 'high'; settings.serviceTier = 'priority';
     settings.approvalsReviewer = 'auto_review';
     settings.activePermissionProfile = { id: ':workspace' };
     settings.sandboxPolicy = { type: 'workspaceWrite', writableRoots: [old.cwd, f.scratch].sort(), networkAccess: true,
@@ -900,7 +1033,9 @@ test('/clear preserves the effective permission policy without changing model se
     assert.equal(object(transferred.activePermissionProfile).id, object(settings.activePermissionProfile).id);
     assert.equal(transferred.approvalsReviewer, 'auto_review');
     assert.equal(transferred.approvalPolicy, settings.approvalPolicy);
-    assert.equal('model' in f.native.clearSettings[0]!.start, false);
+    assert.equal(f.native.clearSettings[0]!.start.model, 'test-model');
+    assert.equal(f.native.clearSettings[0]!.start.serviceTier, 'priority');
+    assert.equal(object(f.native.clearSettings[0]!.start.config).model_reasoning_effort, 'high');
     assert.deepEqual(f.native.writes, []);
   } finally { f.close(); }
 });
