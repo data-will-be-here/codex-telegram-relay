@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { privateDirectory } from './config.js';
+import { privateDirectory, type DirectoryAccess } from './config.js';
 import { displayName, object, string, type Binding, type Json, type MessageMode, type SessionDefaults } from './types.js';
 import { type ViewMode, type WidgetCard, type WidgetDelivery } from './widget-types.js';
 import { type FormattedText } from './format.js';
@@ -10,6 +10,10 @@ import { type ScreenSpec } from './screen-types.js';
 import { type UpdateCache } from './updates.js';
 
 const MAX_ACTIVE_DELIVERIES = 1000;
+const MAX_PAUSED_DELIVERIES = 50;
+export class DeliveryQueueFullError extends Error {
+  constructor() { super('Delivery queue is full; check Telegram connectivity.'); }
+}
 const FILE_REVIEW_LIMIT = 1024 * 1024;
 export const FILE_TOO_LARGE = 'The proposed diff exceeds the 1 MiB review limit.';
 export function fileReviewError(changes: unknown[]): string | null {
@@ -19,6 +23,11 @@ export function fileReviewError(changes: unknown[]): string | null {
   return Buffer.byteLength(JSON.stringify(changes)) > FILE_REVIEW_LIMIT ? FILE_TOO_LARGE : null;
 }
 const OWNER_NOTICE_SQL = "(projectCwd IS NULL AND sourceThreadId IS NULL AND (key LIKE 'notice/%' OR key LIKE 'attention/status/%'))";
+// A durable result can bypass a full queue directly from deferred. Its blocked or
+// in-flight state must not convert it into another ordinary admission.
+const DURABLE_SQL = "(key LIKE 'final/%' OR key LIKE 'attention/%' OR key LIKE 'notice/final-pin/%')";
+const REQUEUE_SQL = `CASE WHEN ${DURABLE_SQL} THEN 'deferred' ELSE 'pending' END`;
+const OCCUPIED_SQL = `(status='pending' OR (status IN ('blocked','sending') AND NOT ${DURABLE_SQL}))`;
 const SETTLED_WIDGET_SQL = "(pinStatus<>'sending' AND everUncertain=0 AND (delivery IN ('retired','disabled') OR (delivery='new' AND json_extract(payload,'$.snapshot.finishedAt') IS NOT NULL) OR (delivery='active' AND json_extract(payload,'$.snapshot.finishedAt') IS NOT NULL AND sentRevision>=CAST(json_extract(payload,'$.revision') AS INTEGER))))";
 
 export interface RichDeliveryPart {
@@ -38,6 +47,14 @@ export interface Delivery {
   richPlan: RichDeliveryPart[] | null; nextPart: number; messageId: number | null;
 }
 export interface DeliveryContext { topicId: number | null; projectCwd: string | null; sourceThreadId: string | null; ownerNotice: boolean; }
+function deliveryContext(row: Record<string, unknown>): DeliveryContext {
+  return {
+    topicId: typeof row.topicId === 'number' ? row.topicId : null,
+    projectCwd: typeof row.projectCwd === 'string' ? row.projectCwd : null,
+    sourceThreadId: typeof row.sourceThreadId === 'string' ? row.sourceThreadId : null,
+    ownerNotice: row.ownerNotice === 1,
+  };
+}
 export interface TopicOperation {
   threadId: string; cwd: string; title: string; attempt: string;
   status: 'missing' | 'creating' | 'uncertain' | 'failed' | 'retry'; retryAt: number;
@@ -79,6 +96,7 @@ export interface AgentRestartJob {
 
 export class State {
   private db: DatabaseSync;
+  private deliveryAccess?: (context: DeliveryContext) => DirectoryAccess;
   private databaseClosed = false;
   private lock: string;
   private lockValue: string;
@@ -159,6 +177,7 @@ export class State {
       if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'richPlan')) this.db.exec('ALTER TABLE outbox ADD COLUMN richPlan TEXT');
       if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'nextPart')) this.db.exec('ALTER TABLE outbox ADD COLUMN nextPart INTEGER NOT NULL DEFAULT 0');
       if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'retryAt')) this.db.exec('ALTER TABLE outbox ADD COLUMN retryAt INTEGER NOT NULL DEFAULT 0');
+      if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'parked')) this.db.exec('ALTER TABLE outbox ADD COLUMN parked INTEGER NOT NULL DEFAULT 0');
       // Repeating deletion of the same verified service message is safe, including after a crash.
       this.db.exec("UPDATE outbox SET status='pending' WHERE status='uncertain' AND key LIKE 'notice/widget-pin-cleanup/%' AND json_extract(richPlan,'$[0].method')='deleteMessage'");
       this.db.exec("UPDATE outbox SET status='pin-uncertain' WHERE status='uncertain' AND key LIKE 'notice/final-pin/%' AND json_extract(richPlan,'$[0].method')='pinChatMessage'");
@@ -205,7 +224,7 @@ export class State {
       for (const row of unsettledAnswers) {
         if (typeof row.messageId === 'number' && row.messageId > 0) {
           if (Number(row.nextPart) >= Number(row.parts)) this.delivered(Number(row.id), row.messageId);
-          else if (row.multipartSafe === 1) this.db.prepare("UPDATE outbox SET status='pending',retryAt=0 WHERE id=?").run(Number(row.id));
+          else if (row.multipartSafe === 1) this.db.prepare(`UPDATE outbox SET status=${REQUEUE_SQL},retryAt=0 WHERE id=?`).run(Number(row.id));
           else this.fallbackWidgetAnswer(Number(row.id));
         }
         else this.fallbackWidgetAnswer(Number(row.id));
@@ -471,7 +490,12 @@ export class State {
       if (previous && previous.topicId !== topicId) {
         this.db.prepare('UPDATE pending_finals SET topicId=? WHERE threadId=? AND topicId=? AND cwd=?').run(topicId, threadId, previous.topicId, cwd);
         this.db.prepare("UPDATE outbox SET status='cancelled' WHERE topicId=? AND key LIKE 'prompt/%' AND status IN ('pending','blocked','held')").run(previous.topicId);
-        this.db.prepare("UPDATE outbox SET topicId=?,status=CASE WHEN key LIKE 'final/%' THEN 'deferred' ELSE 'pending' END WHERE topicId=? AND status IN ('pending','blocked','deferred')").run(topicId, previous.topicId);
+        this.db.prepare(`UPDATE outbox SET topicId=?,status=${REQUEUE_SQL},parked=CASE WHEN ${DURABLE_SQL} THEN 0 ELSE parked END
+          WHERE topicId=? AND status IN ('pending','blocked','deferred')`).run(topicId, previous.topicId);
+      } else if (previous?.cwd === cwd && this.topicOperation(threadId)) {
+        // The owner can confirm the original topic during recovery.
+        this.db.prepare(`UPDATE outbox SET status=${REQUEUE_SQL},parked=CASE WHEN ${DURABLE_SQL} THEN 0 ELSE parked END
+          WHERE topicId=? AND status='blocked'`).run(topicId);
       }
       this.db.prepare('DELETE FROM topic_operations WHERE threadId=?').run(threadId);
       this.db.exec('COMMIT');
@@ -583,7 +607,9 @@ export class State {
     return row ? { binding: JSON.parse(string(row.binding)) as Binding, text: string(row.text), messageId: typeof row.receipt === 'number' ? row.receipt : null } : undefined;
   }
   isWidgetAnswer(key: string): boolean { return !!this.db.prepare('SELECT 1 FROM widget_answers WHERE deliveryKey=?').get(key); }
-  retryDelivery(id: number, retryAt: number): void { this.db.prepare("UPDATE outbox SET status='pending',retryAt=? WHERE id=? AND status='sending'").run(retryAt, id); }
+  retryDelivery(id: number, retryAt: number): void {
+    this.db.prepare(`UPDATE outbox SET status=${REQUEUE_SQL},retryAt=? WHERE id=? AND status='sending'`).run(retryAt, id);
+  }
   fallbackWidgetAnswer(id: number): void {
     const row = this.db.prepare(`SELECT o.key,o.topicId,o.projectCwd,o.sourceThreadId,a.text,a.fallbackQueued
       FROM outbox o JOIN widget_answers a ON a.deliveryKey=o.key WHERE o.id=?`).get(id);
@@ -749,6 +775,43 @@ export class State {
     this.enqueue(key, null, text, markup);
     this.db.prepare("UPDATE outbox SET topicId=? WHERE key=? AND projectCwd IS NULL AND sourceThreadId IS NULL AND status IN ('pending','deferred')").run(topicId, key);
   }
+  /** Outbox supplies the same route checks used immediately before sending. */
+  setDeliveryAccess(check: (context: DeliveryContext) => DirectoryAccess): void {
+    this.deliveryAccess = check;
+  }
+
+  // Keep the original status, order, partial receipts and retry deadlines while lending a slot.
+  // Re-evaluate the whole excess on each admission: a recovered route no longer lends capacity.
+  private admitDelivery(context: DeliveryContext, write: () => void): void {
+    const total = Number(this.db.prepare(`SELECT count(*) AS n FROM outbox WHERE ${OCCUPIED_SQL}`).get()!.n);
+    if (total < MAX_ACTIVE_DELIVERIES) { write(); return; }
+    const needed = total + 1 - MAX_ACTIVE_DELIVERIES;
+    if (needed > MAX_PAUSED_DELIVERIES || !this.deliveryAccess || this.deliveryAccess(context) !== 'allowed' ||
+        (context.topicId !== null && context.sourceThreadId && this.topicOperation(context.sourceThreadId))) throw new DeliveryQueueFullError();
+    const park: number[] = [];
+    const checked = new Map<string, DirectoryAccess>();
+    const candidates = this.db.prepare(`SELECT id,topicId,projectCwd,sourceThreadId,status FROM outbox
+      WHERE status IN ('pending','blocked') AND ${OCCUPIED_SQL} AND NOT ${OWNER_NOTICE_SQL} ORDER BY id DESC`);
+    for (const row of candidates.iterate()) {
+      const candidate = deliveryContext(row);
+      const key = JSON.stringify(candidate);
+      let access = checked.get(key);
+      if (!access) {
+        access = this.deliveryAccess(candidate);
+        checked.set(key, access);
+      }
+      if (access === 'unavailable' || (row.status === 'blocked' && access === 'allowed')) park.push(Number(row.id));
+      if (park.length === needed) break;
+    }
+    if (park.length < needed) throw new DeliveryQueueFullError();
+    this.db.exec('SAVEPOINT queue_reserve');
+    try {
+      this.db.prepare(`WITH reserve AS MATERIALIZED (SELECT value FROM json_each(?))
+        UPDATE outbox SET parked=id IN reserve WHERE ${OCCUPIED_SQL} AND parked<>(id IN reserve)`).run(JSON.stringify(park));
+      write();
+      this.db.exec('RELEASE queue_reserve');
+    } catch (error) { this.db.exec('ROLLBACK TO queue_reserve; RELEASE queue_reserve'); throw error; }
+  }
   enqueue(key: string, topicId: number | null, text: string, markup: Json | null = null, projectCwd?: string, sourceThreadId?: string, label?: string | null): void {
     // A duplicate remains a no-op even while admission is full or after an uncertain send.
     if (this.deliveryExists(key)) return;
@@ -756,13 +819,16 @@ export class State {
     const cachedAnswer = /^(?:attention\/widget-answer|attention\/final-widget-fallback)\//u.test(key);
     if (!approval && !cachedAnswer && text.length > 40_000) text = text.slice(0, 39_900) + '\n[Message shortened. See the terminal for the full answer.]';
     const durable = key.startsWith('final/') || key.startsWith('attention/');
-    if (!durable && Number(this.db.prepare("SELECT count(*) AS n FROM outbox WHERE status IN ('pending','blocked')").get()?.n ?? 0) >= MAX_ACTIVE_DELIVERIES) throw new Error('Delivery queue is full; check Telegram connectivity.');
     const binding = topicId === null ? undefined : this.topic(topicId);
     const blocked = binding && this.topicOperation(binding.threadId);
     // Final answers are durable before queue admission and remain outside the active-work cap.
     const status = blocked ? key.startsWith('prompt/') ? 'cancelled' : 'blocked' : durable ? 'deferred' : 'pending';
     const sessionName = label ?? binding?.taskName ?? binding?.sessionName ?? (sourceThreadId ? this.binding(sourceThreadId)?.sessionName : null) ?? null;
-    this.db.prepare('INSERT OR IGNORE INTO outbox(key,topicId,text,markup,at,status,projectCwd,sourceThreadId,sessionName) VALUES(?,?,?,?,?,?,?,?,?)').run(key, topicId, text, markup === null ? null : JSON.stringify(markup), Date.now(), status, projectCwd ?? binding?.cwd ?? null, sourceThreadId ?? binding?.threadId ?? null, sessionName);
+    const cwd = projectCwd ?? binding?.cwd ?? null, thread = sourceThreadId ?? binding?.threadId ?? null;
+    const insert = () => this.db.prepare('INSERT OR IGNORE INTO outbox(key,topicId,text,markup,at,status,projectCwd,sourceThreadId,sessionName) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(key, topicId, text, markup === null ? null : JSON.stringify(markup), Date.now(), status, cwd, thread, sessionName);
+    if (durable || status === 'cancelled') insert();
+    else this.admitDelivery({ topicId, projectCwd: cwd, sourceThreadId: thread, ownerNotice: !cwd && !thread && key.startsWith('notice/') }, insert);
   }
   // Only a live native request can claim a proposal. Persist no transport credentials or decision tokens here.
   saveFileProposal(thread: string, turn: string, item: string, changes: unknown[], identity?: string, patch = false): boolean {
@@ -859,34 +925,55 @@ export class State {
     this.db.exec("UPDATE outbox SET status='cancelled' WHERE status IN ('pending','held','sending') AND key IN (SELECT c.deliveryKey FROM approval_cards c JOIN approval_requests r ON r.identity=c.requestIdentity WHERE r.status='resolved')");
   }
   approvalMarkup(key: string, markup: Json, ownerToken: string): boolean {
-    return Number(this.db.prepare(`UPDATE outbox SET markup=?,status=CASE WHEN status='held' THEN 'pending' ELSE status END
-      WHERE key=? AND key IN (SELECT deliveryKey FROM approval_cards WHERE ownerToken=?) AND status IN ('pending','held','sent')
-      AND (status!='held' OR (SELECT count(*) FROM outbox WHERE status IN ('pending','blocked'))<${MAX_ACTIVE_DELIVERIES})`)
-      .run(JSON.stringify(markup), key, ownerToken).changes) > 0;
+    const held = this.db.prepare(`SELECT topicId,projectCwd,sourceThreadId FROM outbox WHERE key=? AND status='held'
+      AND key IN (SELECT deliveryKey FROM approval_cards WHERE ownerToken=?)`).get(key, ownerToken);
+    let updated = false;
+    const write = () => {
+      updated = Number(this.db.prepare(`UPDATE outbox SET markup=?,parked=CASE WHEN status='held' THEN 0 ELSE parked END,
+        status=CASE WHEN status='held' THEN 'pending' ELSE status END
+        WHERE key=? AND key IN (SELECT deliveryKey FROM approval_cards WHERE ownerToken=?) AND status IN ('pending','held','sent')`)
+        .run(JSON.stringify(markup), key, ownerToken).changes) > 0;
+    };
+    if (!held) write();
+    else {
+      try { this.admitDelivery(deliveryContext(held), write); }
+      catch (error) { if (!(error instanceof DeliveryQueueFullError)) throw error; }
+    }
+    return updated;
   }
   next(paused: readonly DeliveryContext[] = []): Delivery | undefined {
     // A disconnected volume can occupy the entire active queue. While it is offline,
     // select the next reachable item directly, including deferred finals, without
     // changing paused rows or their retry deadlines.
-    if (!paused.length) this.db.exec(`UPDATE outbox SET status='pending' WHERE id IN (
+    if (!paused.length) this.db.exec(`UPDATE outbox SET status='pending',parked=0 WHERE id IN (
       SELECT id FROM outbox WHERE status='deferred' ORDER BY CASE WHEN key LIKE 'attention/%' THEN 0 ELSE 1 END,id
-      LIMIT MAX(0,${MAX_ACTIVE_DELIVERIES}-(SELECT count(*) FROM outbox WHERE status='pending'))
+      LIMIT MAX(0,${MAX_ACTIVE_DELIVERIES}-(SELECT count(*) FROM outbox WHERE ${OCCUPIED_SQL}))
     )`);
-    const available = paused.length ? `status IN ('pending','deferred') AND (${OWNER_NOTICE_SQL} OR NOT EXISTS (
+    const reachable = `(${OWNER_NOTICE_SQL} OR NOT EXISTS (
       SELECT 1 FROM json_each(?) p WHERE p.value->>'topicId' IS outbox.topicId AND p.value->>'projectCwd' IS outbox.projectCwd
         AND p.value->>'sourceThreadId' IS outbox.sourceThreadId
-    ))` : "status='pending'";
-    const row = this.db.prepare(`SELECT *,${OWNER_NOTICE_SQL} AS ownerNotice FROM outbox WHERE ${available} AND retryAt<=?
+    ))`;
+    const excluded = JSON.stringify(paused);
+    if (this.db.prepare("SELECT 1 FROM outbox WHERE parked=1 AND status IN ('pending','blocked') LIMIT 1").get()) {
+      // Reassign only the excess after a remount or restart. Unreachable work yields first.
+      this.db.prepare(`WITH overflow AS MATERIALIZED (
+        SELECT id FROM outbox WHERE status IN ('pending','blocked') AND ${OCCUPIED_SQL}
+        ORDER BY CASE WHEN status='blocked' OR NOT ${reachable} THEN 0 WHEN retryAt>? THEN 1
+          WHEN key LIKE 'attention/%' OR key LIKE 'prompt/%' THEN 3 ELSE 2 END,id DESC
+        LIMIT MAX(0,(SELECT count(*) FROM outbox WHERE ${OCCUPIED_SQL})-${MAX_ACTIVE_DELIVERIES})
+      ) UPDATE outbox SET parked=id IN overflow WHERE status IN ('pending','blocked') AND parked<>(id IN overflow)`)
+        .run(excluded, Date.now());
+    }
+    const available = `status IN ('pending','deferred')${paused.length ? ' AND ' + reachable : ''}`;
+    const row = this.db.prepare(`SELECT *,${OWNER_NOTICE_SQL} AS ownerNotice FROM outbox WHERE parked=0 AND ${available} AND retryAt<=?
       ORDER BY CASE WHEN key LIKE 'attention/%' OR key LIKE 'prompt/%' THEN 0 WHEN key LIKE 'notice/final-pin/%' THEN 2 ELSE 1 END,id LIMIT 1`)
-      .get(...(paused.length ? [JSON.stringify(paused)] : []), Date.now());
+      .get(...(paused.length ? [excluded] : []), Date.now());
     if (!row) return undefined;
     return {
-      id: Number(row.id), key: string(row.key), topicId: row.topicId === null ? null : Number(row.topicId), text: string(row.text),
-      markup: row.markup === null ? null : object(JSON.parse(string(row.markup))), projectCwd: typeof row.projectCwd === 'string' ? row.projectCwd : null,
-      sourceThreadId: typeof row.sourceThreadId === 'string' ? row.sourceThreadId : null,
+      ...deliveryContext(row), id: Number(row.id), key: string(row.key), text: string(row.text),
+      markup: row.markup === null ? null : object(JSON.parse(string(row.markup))),
       sessionName: typeof row.sessionName === 'string' ? row.sessionName : null,
       projectLabel: this.workspaceLabel(typeof row.projectCwd === 'string' ? row.projectCwd : null),
-      ownerNotice: row.ownerNotice === 1,
       richPlan: typeof row.richPlan === 'string' ? JSON.parse(row.richPlan) as RichDeliveryPart[] : null,
       nextPart: Number(row.nextPart), messageId: row.messageId === null ? null : Number(row.messageId),
     };
@@ -900,7 +987,7 @@ export class State {
   }
   pauseTextDelivery(id: number, parts: RichDeliveryPart[], nextPart: number, messageId: number | null): void {
     // Freeze the actual chunk boundaries (including any entity fallback) together with the cursor.
-    this.db.prepare("UPDATE outbox SET richPlan=?,nextPart=?,messageId=?,status='pending' WHERE id=? AND status='sending'")
+    this.db.prepare(`UPDATE outbox SET richPlan=?,nextPart=?,messageId=?,status=${REQUEUE_SQL} WHERE id=? AND status='sending'`)
       .run(JSON.stringify(parts), nextPart, messageId, id);
   }
   private queueFinalPin(row: Record<string, unknown> | undefined, messageId: number, pin: { ownerId: number; context: DeliveryContext }): void {
@@ -912,7 +999,7 @@ export class State {
     const plan: RichDeliveryPart[] = [{ method: 'pinChatMessage', params: { chat_id: pin.ownerId, message_id: messageId },
       pinContext: { threadId: row.sourceThreadId, topicId: row.topicId, cwd: row.projectCwd } }];
     this.db.prepare(`INSERT OR IGNORE INTO outbox(key,topicId,text,markup,at,status,projectCwd,sourceThreadId,sessionName,richPlan)
-      VALUES(?,?,'',NULL,?,'pending',?,?,?,?)`).run(`notice/final-pin/${original}`, row.topicId, Date.now(), row.projectCwd, row.sourceThreadId,
+      VALUES(?,?,'',NULL,?,'deferred',?,?,?,?)`).run(`notice/final-pin/${original}`, row.topicId, Date.now(), row.projectCwd, row.sourceThreadId,
       typeof row.sessionName === 'string' ? row.sessionName : null, JSON.stringify(plan));
   }
   rememberFinalPin(id: number, messageId: number, pin: { ownerId: number; context: DeliveryContext } | undefined): void {
@@ -959,7 +1046,7 @@ export class State {
   uncertain(id: number): void { this.db.prepare("UPDATE outbox SET status='uncertain' WHERE id=?").run(id); }
   deliveryContexts(): DeliveryContext[] {
     return this.db.prepare(`SELECT DISTINCT topicId,projectCwd,sourceThreadId,${OWNER_NOTICE_SQL} AS ownerNotice FROM outbox WHERE status IN ('pending','blocked','deferred','held')`).all()
-      .map(row => ({ topicId: row.topicId, projectCwd: row.projectCwd, sourceThreadId: row.sourceThreadId, ownerNotice: row.ownerNotice === 1 })) as DeliveryContext[];
+      .map(deliveryContext);
   }
   cancelContext(context: DeliveryContext): void {
     this.db.prepare(`UPDATE outbox SET status='cancelled' WHERE topicId IS ? AND projectCwd IS ? AND sourceThreadId IS ? AND ${OWNER_NOTICE_SQL}=? AND status IN ('pending','blocked','deferred','held')`).run(context.topicId, context.projectCwd, context.sourceThreadId, context.ownerNotice ? 1 : 0);

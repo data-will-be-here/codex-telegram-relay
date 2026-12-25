@@ -128,7 +128,9 @@ export class Outbox {
     this.persistWidget(id, () => this.state.widgetDelivered(id, revision, messageId, Date.now()));
   }
   constructor(private readonly state: State, private readonly telegram: Telegram,
-    private readonly config: Pick<Config, 'ownerId' | 'roots' | 'sessionScope' | 'ignoredThreadIds' | 'newSessions'>, private readonly interval = 1100) {}
+    private readonly config: Pick<Config, 'ownerId' | 'roots' | 'sessionScope' | 'ignoredThreadIds' | 'newSessions'>, private readonly interval = 1100) {
+    state.setDeliveryAccess(context => this.access(context));
+  }
   private access(context: DeliveryContext): DirectoryAccess {
     if (context.ownerNotice) return 'allowed';
     const binding = context.topicId === null ? context.sourceThreadId ? this.state.binding(context.sourceThreadId) : undefined : this.state.topic(context.topicId);

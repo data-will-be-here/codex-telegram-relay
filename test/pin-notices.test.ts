@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { State } from '../src/state.js';
 import { Outbox, TelegramError } from '../src/telegram.js';
 import { object, type Json } from '../src/types.js';
-import { fixture, temporary, FakeTelegram } from './helpers.js';
+import { fixture, temporary, FakeTelegram, message } from './helpers.js';
 
 async function setup() {
   const f = await fixture();
@@ -30,6 +31,40 @@ test('only the service notice is deleted, once, without changing the pin or send
     assert.equal(f.telegram.calls.some(c => /pinChatMessage/u.test(c.method)), false);
     assert.equal(f.state.widgetCard('thread-a', 'turn')!.messageId, 1001); assert.deepEqual(f.codex.writes, []);
     assert.equal(f.telegram.sent().length, 0); assert.equal(f.state.offset(), 3);
+  } finally { f.close(); }
+});
+
+test('pin cleanup never blocks the next owner input when the outbox and its offline reserve fill up', async () => {
+  const f = await setup();
+  try {
+    f.bridge.config.sessionScope = 'all';
+    for (let i = 0; i < 1000; i++) f.state.enqueue(`filler/${i}`, 102, 'Queued');
+    await f.bridge.update(service());
+    assert.equal(f.state.offset(), 2);
+    assert.equal(f.state.deliveryExists('notice/widget-pin-cleanup/42/1067'), false);
+    renameSync(f.projectB, join(f.dir, 'away'));
+    for (let i = 0; i < 50; i++) f.state.enqueue(`reserve/${i}`, 101, 'Queued');
+    await f.bridge.update(service(2, 1068));
+    assert.equal(f.state.offset(), 3);
+    assert.equal(f.state.deliveryExists('notice/widget-pin-cleanup/42/1068'), false);
+    const input = message(3, 101, 'Continue');
+    await f.bridge.update(input); await f.bridge.update(input);
+    assert.equal(f.state.offset(), 4);
+    assert.deepEqual(f.codex.writes, [{ method: 'start', params: { threadId: 'thread-a', text: 'Continue' } }]);
+  } finally { f.close(); }
+});
+
+test('a database failure while queuing pin cleanup leaves the update unacknowledged', async () => {
+  const f = await setup();
+  try {
+    const db = new DatabaseSync(join(f.state.home, 'state.sqlite'));
+    try {
+      db.exec("CREATE TRIGGER blocked BEFORE INSERT ON outbox BEGIN SELECT RAISE(FAIL,'outbox unavailable'); END");
+    } finally { db.close(); }
+    const offset = f.state.offset();
+    await assert.rejects(f.bridge.update(service()), /outbox unavailable/u);
+    assert.equal(f.state.offset(), offset);
+    assert.deepEqual(f.codex.writes, []);
   } finally { f.close(); }
 });
 

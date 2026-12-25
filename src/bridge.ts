@@ -4,7 +4,7 @@ import { allowedSessionDirectory, sessionDirectoryAccess, type Config } from './
 import { FirstMessageRequiredError, isMissingThread, RECENT_TURNS, RpcError } from './codex.js';
 import { Drafts } from './drafts.js';
 import { commandHelp } from './commands.js';
-import { State, FILE_TOO_LARGE, fileReviewError, type ApprovalCard } from './state.js';
+import { State, DeliveryQueueFullError, FILE_TOO_LARGE, fileReviewError, type ApprovalCard } from './state.js';
 import { Topics } from './topics.js';
 import { TopicRenames } from './topic-renames.js';
 import { Attachments, AttachmentError } from './attachments.js';
@@ -34,6 +34,7 @@ interface Prompt {
   approval?: ApprovalCard;
   missingDiff?: boolean;
   approvalMarkup?: Json;
+  waitingForSpace?: { enqueue: (key: string) => void; attachment: symbol; owner: number; attemptedAt: number };
   refreshAfter?: number;
   refreshAttempts?: number;
   refreshing?: boolean;
@@ -72,6 +73,7 @@ export class Bridge {
   private generation = randomUUID();
   private discovering = false;
   private approvalRefreshAt = 0;
+  private nextApprovalAdmissionAt = 0;
   private startedAt = Date.now();
   private topics: Topics;
   private topicRenames: TopicRenames;
@@ -987,16 +989,85 @@ export class Bridge {
     const markup = this.approvalKeyboard(prompt);
     prompt.approvalMarkup = markup;
     const receipt = this.state.approvalReceipt(key);
-    if (!receipt) enqueue(key);
+    if (!receipt) { this.enqueueApproval(prompt, enqueue); return; }
     prompt.approvalMarkup = this.screens.markup(key, markup)!;
-    if (receipt?.status === 'pending' || receipt?.status === 'held') this.state.approvalMarkup(key, prompt.approvalMarkup, prompt.token);
-    else if (receipt) await this.refreshApproval(prompt);
+    if (receipt.status === 'pending' || receipt.status === 'held') this.state.approvalMarkup(key, prompt.approvalMarkup, prompt.token);
+    else await this.refreshApproval(prompt);
+  }
+
+  private enqueueApproval(prompt: Prompt, enqueue: (key: string) => void): boolean {
+    const key = this.promptKey(prompt);
+    try { enqueue(key); }
+    catch (error) {
+      // Only a definite admission refusal can precede a fresh attempt. Never replay a known outbox row.
+      const attachment = this.attached.get(prompt.binding.threadId);
+      if (!(error instanceof DeliveryQueueFullError) || !attachment || this.state.approvalReceipt(key)) {
+        delete prompt.waitingForSpace;
+        throw error;
+      }
+      prompt.waitingForSpace ??= { enqueue, attachment, owner: this.config.ownerId, attemptedAt: 0 };
+      return false;
+    }
+    delete prompt.waitingForSpace;
+    prompt.approvalMarkup = this.screens.markup(key, this.approvalKeyboard(prompt))!;
+    return true;
+  }
+
+  private async retryApprovalAdmission(prompt: Prompt): Promise<boolean> {
+    const waiting = prompt.waitingForSpace;
+    if (!waiting || prompt.refreshing) return false;
+    const { threadId, topicId, cwd } = prompt.binding;
+    const current = () => {
+      const saved = this.state.binding(threadId);
+      if (this.closed || this.prompts.get(prompt.token) !== prompt || !this.pending(prompt) ||
+          this.config.ownerId !== waiting.owner || this.attached.get(threadId) !== waiting.attachment ||
+          saved?.topicId !== topicId || saved.cwd !== cwd || this.state.topicOperation(threadId) ||
+          this.state.archivedSession(threadId) || this.closingSessions.has(threadId) || this.state.resettingTopic(topicId) ||
+          this.config.ignoredThreadIds?.includes(threadId)) return 'denied';
+      return sessionDirectoryAccess(cwd, this.config, this.state.ownsScratch(cwd, threadId));
+    };
+    prompt.refreshing = true;
+    waiting.attemptedAt = Date.now();
+    this.nextApprovalAdmissionAt = waiting.attemptedAt + 1000;
+    try {
+      // Check without detaching the session when a mounted directory temporarily disappears.
+      const before = current();
+      if (before === 'unavailable') return false;
+      let verified = false;
+      if (before === 'allowed') {
+        try {
+          const origin = string(prompt.request.params.threadId) || threadId;
+          if (origin === threadId) {
+            const live = await this.codex.read(threadId, 1000);
+            verified = live.id === threadId && live.cwd === cwd && object(live.status).type !== 'notLoaded';
+          } else verified = await this.promptAllowed(prompt);
+        } catch (error) {
+          if (error instanceof RpcError) return false;
+          throw error;
+        }
+      }
+      const after = current();
+      if (verified && after === 'unavailable') return false;
+      if (!verified || after !== 'allowed') {
+        delete prompt.waitingForSpace;
+        if (this.prompts.get(prompt.token) === prompt) this.prompts.delete(prompt.token);
+        return false;
+      }
+      if (this.state.approvalReceipt(this.promptKey(prompt))) { delete prompt.waitingForSpace; return false; }
+      return this.enqueueApproval(prompt, waiting.enqueue);
+    } finally { prompt.refreshing = false; }
   }
 
   /** Refresh known card controls; edits never manufacture another message after a lost acknowledgement. */
   async flushApproval(): Promise<boolean> {
-    for (const prompt of this.prompts.values()) if (await this.refreshApproval(prompt)) return true;
-    return false;
+    let waiting: Prompt | undefined;
+    for (const prompt of this.prompts.values()) {
+      if (prompt.waitingForSpace) {
+        if (!prompt.refreshing && prompt.waitingForSpace.attemptedAt < (waiting?.waitingForSpace?.attemptedAt ?? Infinity)) waiting = prompt;
+      } else if (await this.refreshApproval(prompt)) return true;
+    }
+    // At most one admission check per second. A refusal must let output drain ordinary work.
+    return waiting && Date.now() >= this.nextApprovalAdmissionAt ? this.retryApprovalAdmission(waiting) : false;
   }
 
   private async refreshApproval(prompt: Prompt): Promise<boolean> {
@@ -1069,8 +1140,13 @@ export class Bridge {
     if (!binding || binding.topicId !== subject.topicId || binding.cwd !== subject.cwd ||
         this.config.ignoredThreadIds?.includes(binding.threadId) || !this.allowed(binding.cwd, binding.threadId) ||
         pinned.message_thread_id !== undefined && pinned.message_thread_id !== binding.topicId) return;
-    this.state.enqueueScreen(`notice/widget-pin-cleanup/${this.config.ownerId}/${serviceId}`, binding.topicId, '', null,
-      [{ method: 'deleteMessage', params: { chat_id: this.config.ownerId, message_id: serviceId } }]);
+    try {
+      this.state.enqueueScreen(`notice/widget-pin-cleanup/${this.config.ownerId}/${serviceId}`, binding.topicId, '', null,
+        [{ method: 'deleteMessage', params: { chat_id: this.config.ownerId, message_id: serviceId } }]);
+    } catch (error) {
+      // Optional cleanup must not block polling when all delivery slots are occupied.
+      if (!(error instanceof DeliveryQueueFullError)) throw error;
+    }
   }
 
   async update(update: Json): Promise<void> {
@@ -1686,6 +1762,7 @@ export class Bridge {
   }
   private promptKey(prompt: Prompt): string { return prompt.approval?.deliveryKey ?? `prompt/${this.generation}/${prompt.token}/${prompt.index}`; }
   private async clearPrompt(prompt: Prompt, outcome = 'Request closed in Codex.'): Promise<void> {
+    delete prompt.waitingForSpace;
     this.prompts.delete(prompt.token);
     const key = this.promptKey(prompt);
     if (prompt.approval && this.state.approvalPending(prompt.approval.identity) && !this.state.ownsApprovalCard(key, prompt.token)) return;
@@ -1739,6 +1816,14 @@ export class Bridge {
       { inline_keyboard: [[{ text: 'Show approval again', callback_data: `ar:${prompt.approval!.deliveryKey.split('/').at(-1)}` }]] });
   }
   private async recoverApproval(prompt: Prompt): Promise<void> {
+    if (prompt.waitingForSpace) {
+      if (prompt.refreshing) return;
+      await this.retryApprovalAdmission(prompt);
+      if (prompt.waitingForSpace && this.pending(prompt)) this.state.enqueue(`attention/approval-queue/${this.promptKey(prompt)}`,
+        prompt.binding.topicId, 'The approval is waiting for space in the queue. The relay will retry while the request is open. No decision was sent.',
+        null, prompt.binding.cwd, prompt.binding.threadId);
+      return;
+    }
     if (!prompt.approval || !this.pending(prompt) || !await this.promptAllowed(prompt) ||
         this.prompts.get(prompt.token) !== prompt || !this.pending(prompt)) {
       this.notice(prompt.binding.topicId, 'This approval is closed or cannot currently be verified. No decision was submitted.'); return;
