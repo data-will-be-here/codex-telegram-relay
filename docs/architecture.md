@@ -1,6 +1,6 @@
 # Architecture and compatibility
 
-## Delivery recovery and local upgrades (unreleased)
+## Delivery recovery and local upgrades (v0.1.26)
 
 Telegram polling commits a contiguous prefix of each batch. If journaling fails, the relay stops processing that batch and polls again from the durable offset. A journaled instruction with an uncertain native outcome still requires owner review.
 
@@ -237,7 +237,7 @@ Native executable discovery resolves Unix symlinks and known npm launchers to na
 
 `doctor` initializes the native proxy, lists loaded threads and reads metadata. After local configuration validation, the Codex probe and the Bot API checks run independently. The bot checks use only [getMe](https://core.telegram.org/bots/api#getme) and [getWebhookInfo](https://core.telegram.org/bots/api#getwebhookinfo). They cannot prove that a particular topic accepts messages. Doctor never polls for updates, sends a test message, resumes a thread, starts a model turn or changes Codex settings. An unreadable configuration prevents guessing a native installation or using unverified pairing data. A failed check sets a nonzero exit code. An absent configuration before setup is expected.
 
-The development build of `doctor` reads aggregate queue counters without running migrations or starting workers. Pending messages include held, blocked and deferred deliveries and unresolved completion markers. Uncertain counts include incoming and outgoing records and widgets with a past uncertain result. Pending files include preparation. The separate in-progress count includes incoming dispatch, outbox sends, initial widget sends and file uploads. An interrupted worker can leave those markers until restart. A missing database before first start is normal. The reader uses an immutable snapshot for a closed database and a read-only transaction for an active WAL database. SQLite can update reader marks in the active shared-memory file. Incomplete journal sets or unreadable state produce an unavailable status. The command never retries deliveries.
+`doctor` reads aggregate queue counters without running migrations or starting workers. Pending messages include held, blocked and deferred deliveries and unresolved completion markers. Uncertain counts include incoming and outgoing records and widgets with a past uncertain result. Pending files include preparation. The separate in-progress count includes incoming dispatch, outbox sends, initial widget sends and file uploads. An interrupted worker can leave those markers until restart. A missing database before first start is normal. The reader uses an immutable snapshot for a closed database and a read-only transaction for an active WAL database. SQLite can update reader marks in the active shared-memory file. Incomplete journal sets or unreadable state produce an unavailable status. The command never retries deliveries.
 
 `doctor --redact` omits session rows, local paths and the bot username. Counts and version information remain visible. Normal discovery labels use the selected directory scope and relay-owned scratch records. The displayed list is capped before project filtering, so the relay may attach other eligible sessions. The command reports when that cap truncates the list.
 

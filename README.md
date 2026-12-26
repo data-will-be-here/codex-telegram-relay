@@ -35,7 +35,7 @@ Install Codex Telegram Relay on my computer: https://github.com/data-will-be-her
 Follow the README's "Agent-assisted installation" instructions. Before pairing or starting the relay, explain the remote-control risk and recommend the Telegram account/device protections in that workflow. Explain automatic discovery versus selected projects and ask which mode I want before configuring it. Complete local installation and help me pair my own Telegram bot. If the installed release supports file exports, offer to help add artifact-delivery instructions to my AGENTS.md. I will enter the token locally with hidden input; do not ask me to paste it into this chat.
 ```
 
-[Public preview v0.1.25](https://github.com/data-will-be-here/codex-telegram-relay/releases/tag/v0.1.25) remembers your confirmed `/model` and `/permissions` choices for new conversations. Check them in `/new` or use project defaults for one session. `/clear` keeps the current session’s settings. Use `/approvals` to recover pending file reviews. Supported MCP confirmations and replies sent during a running turn now appear in the session topic.
+[Public preview v0.1.26](https://github.com/data-will-be-here/codex-telegram-relay/releases/tag/v0.1.26) adds **Continue** after a broken Codex response stream. Review MCP confirmations in Telegram and bring back a pending card with `/approvals`. New installations use Classic. Existing view preferences are preserved.
 
 `main` is the release branch; ongoing development and contribution PRs use `dev`. Install a version tag as shown below for a reproducible release.
 
@@ -86,7 +86,7 @@ Install from the GitHub source release. No npm registry package is published.
 > **Account security:** This bot is remote control of Codex. Anyone controlling your paired Telegram account can act within the connected sessions' permissions and may obtain readable files or their contents. Protect the account, bot token and computer/server. Enable Telegram's cloud password (Two-Step Verification), an app passcode with auto-lock, and a device screen lock; review active sessions. The cloud password protects new logins, not an already unlocked session. See the [security guidance](SECURITY.md#protect-the-account-you-pair).
 
 ```sh
-git clone --branch v0.1.25 https://github.com/data-will-be-here/codex-telegram-relay.git
+git clone --branch v0.1.26 https://github.com/data-will-be-here/codex-telegram-relay.git
 cd codex-telegram-relay
 npm ci
 npm start -- doctor
@@ -117,7 +117,7 @@ codex-telegram-relay start
 
 ### Upgrade an existing installation
 
-**Before upgrading to v0.1.25, stop the relay and back up its complete private state directory** (including SQLite sidecar files, configuration and pairing). Keep that backup private. Version 0.1.25 stores confirmed choices and pending file changes in the private SQLite database. State introduced in v0.1.21 stores per-turn task labels and persists review/settings screen plans alongside widget/table/file delivery progress, status snapshots and new-session/reset state. **In-place downgrade to v0.1.19 or older is unsupported even after queues drain**: old code cannot use the upgraded database layout. Do not use an older release to handle pending v0.1.22 screen deliveries, approval Details or pin jobs. For rollback, stop every relay process and restore a compatible pre-upgrade backup; restoring it does not undo later Telegram/Codex actions, so reconcile post-backup deliveries and sessions before restarting. Prefer a forward fix if newer state must be preserved.
+**Before upgrading to v0.1.26, stop the relay and back up its complete private state directory** (including SQLite sidecar files, configuration and pairing). Keep that backup private. Keep the CLI and worker on the same version. Version 0.1.26 records one-use continuation buttons, delivery cooldowns and file export permissions in the private SQLite database. It preserves saved choices and pending file changes. State introduced in v0.1.21 stores per-turn task labels and persists review/settings screen plans alongside widget/table/file delivery progress, status snapshots and new-session/reset state. **In-place downgrade to v0.1.19 or older is unsupported even after queues drain**: old code cannot use the upgraded database layout. Do not use an older release to handle pending v0.1.22 screen deliveries, approval Details or pin jobs. For rollback, stop every relay process and restore a compatible pre-upgrade backup; restoring it does not undo later Telegram/Codex actions, so reconcile post-backup deliveries and sessions before restarting. Prefer a forward fix if newer state must be preserved.
 
 Since v0.1.20, newly opened sessions wait for their first local Codex message before the relay creates a topic. Existing saved topics explain this waiting state instead of reporting a connection failure. Readiness is retried automatically without submitting or replaying instructions.
 
@@ -425,11 +425,11 @@ An explicit `--codex-bin PATH` selects fixed mode. A failed fixed choice does no
 
 `npm start -- doctor --check-codex-update` optionally reads the official public stable-version metadata. Normal startup and reconnect do not check or install Codex updates, change `CODEX_HOME`, or restart the shared daemon. CI checks both the pinned baseline and a separately resolved current stable installation/proxy command; this smoke test is not a full Telegram acceptance test.
 
-**Local diagnostics on dev (unreleased).** After setup says “Pairing saved locally”, the bot is paired even if Telegram did not confirm the welcome message. Check the chat, run `npm start -- doctor`, then use `npm start`. No second setup is needed.
+**Local diagnostics.** After setup says “Pairing saved locally”, the bot is paired even if Telegram did not confirm the welcome message. Check the chat, run `npm start -- doctor`, then use `npm start`. No second setup is needed.
 
 Doctor checks the Codex connection and Telegram independently. It reports private-topic support, webhook status, pending work, uncertain outcomes and operations still marked in progress. Before repeating an operation with no confirmed outcome, check Telegram and Codex. A saved topic in `/sessions` can be disconnected or paused. The status beside it explains the local reason when known.
 
-The development build of `doctor` reports incoming operations that never reached dispatch, definite rejections and uncertain outcomes separately. If a write was attempted without confirmation, check Codex before repeating the instruction. A confirmed instruction can still be running. When `/model` or `/permissions` succeeds in the current session, the relay reports any separate failure to save the choice for `/new`.
+`doctor` reports incoming operations that never reached dispatch, definite rejections and uncertain outcomes separately. If a write was attempted without confirmation, check Codex before repeating the instruction. A confirmed instruction can still be running. When `/model` or `/permissions` succeeds in the current session, the relay reports any separate failure to save the choice for `/new`.
 
 If Telegram returns HTTP 429 for a queued message or upload, both queues pause for that chat until the [requested retry time](https://core.telegram.org/bots/api#responseparameters). The deadline survives a normal restart. Polling continues. Urgent notices and prompts get priority when delivery resumes. Pending exports keep their original ten-minute expiry. During a topic creation cooldown, `/repair` shows the remaining time. You can still use `/bind` in an existing topic.
 

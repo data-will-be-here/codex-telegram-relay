@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.26 — 2026-12-26
+
+- Explain interrupted Codex response streams and preserve partial replies. **Continue** asks Codex to check completed steps and finish the remaining work once. Only the latest failed turn in an available session is eligible.
+- Show the full server prompt for MCP confirmations without input fields. Recover live cards with `/approvals`. Keep tool arguments private and require a matching staged-change review for Railway deployments.
+- Start new installations in Classic and preserve existing view choices. Check Telegram and Codex independently in `doctor`, distinguish saved pairing from welcome delivery, and explain session availability in `/sessions`.
+- Protect delivery capacity for reachable projects. Restore approvals that could not enter a full queue. Report missing final replies after bounded history checks and keep uncertain writes from replaying.
+- Share Telegram rate-limit pauses across queued messages and files, preserve deadlines across restarts, and respect topic creation limits during `/repair`. Existing topics can still use `/bind`.
+- Recheck project access and file export authorization before dispatch. Disabling file export retires queued permissions. Keep the CLI and relay on the same version when upgrading.
+
 ## 0.1.25 — 2026-12-25
 
 - Remember the owner’s last confirmed model, reasoning effort, speed and permission mode for `/new` and `/new PATH`. Show the choices before creation and offer project defaults for a single conversation. Full Access and custom profiles require confirmation for each destination.
