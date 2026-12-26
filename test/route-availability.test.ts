@@ -4,7 +4,7 @@ import { renameSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { allowedDirectory } from '../src/config.js';
 import { Outbox } from '../src/telegram.js';
-import { fixture, messageBody } from './helpers.js';
+import { fixture, messageBody, seedQueue } from './helpers.js';
 
 test('a missing project root does not revoke a reachable neighbour in either selection order', async () => {
   const f = await fixture();
@@ -69,7 +69,7 @@ test('a full offline queue does not block a healthy final or an owner diagnostic
   const f = await fixture();
   try {
     f.bridge.config.sessionScope = 'all';
-    for (let i = 0; i < 1000; i++) f.state.enqueue(`filler/${i}`, 101, 'Offline');
+    seedQueue(f.state, 1000, i => [`filler/${i}`, 101, 'Offline']);
     renameSync(f.projectA, join(f.dir, 'away'));
     f.state.enqueue('final/thread-b/online', 102, 'Online');
     f.state.enqueueOwnerNotice('attention/status/local', 101, 'Owner diagnostic');

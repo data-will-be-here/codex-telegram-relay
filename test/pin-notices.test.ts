@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { State } from '../src/state.js';
 import { Outbox, TelegramError } from '../src/telegram.js';
 import { object, type Json } from '../src/types.js';
-import { fixture, temporary, FakeTelegram, message } from './helpers.js';
+import { fixture, temporary, FakeTelegram, message, seedQueue } from './helpers.js';
 
 async function setup() {
   const f = await fixture();
@@ -38,7 +38,7 @@ test('pin cleanup never blocks the next owner input when the outbox and its offl
   const f = await setup();
   try {
     f.bridge.config.sessionScope = 'all';
-    for (let i = 0; i < 1000; i++) f.state.enqueue(`filler/${i}`, 102, 'Queued');
+    seedQueue(f.state, 1000, i => [`filler/${i}`, 102, 'Queued']);
     await f.bridge.update(service());
     assert.equal(f.state.offset(), 2);
     assert.equal(f.state.deliveryExists('notice/widget-pin-cleanup/42/1067'), false);

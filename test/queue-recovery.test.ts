@@ -4,7 +4,7 @@ import { mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { DeliveryQueueFullError, State } from '../src/state.js';
 import { Outbox } from '../src/telegram.js';
-import { FakeTelegram, fixture, messageBody, temporary } from './helpers.js';
+import { FakeTelegram, fixture, messageBody, seedQueue, temporary } from './helpers.js';
 
 test('one stalled delivery can lend only one slot to a reachable route, including while its neighbour is sending', async () => {
   const f = await fixture();
@@ -31,7 +31,7 @@ test('one stalled delivery can lend only one slot to a reachable route, includin
 test('promoted finals can lend slots while offline and stay durable when the reserve fills', async () => {
   const f = await fixture();
   try {
-    for (let i = 0; i < 1000; i++) f.state.enqueue(`final/thread-a/${i}`, 101, 'A');
+    seedQueue(f.state, 1000, i => [`final/thread-a/${i}`, 101, 'A']);
     assert.equal(f.state.next()!.key, 'final/thread-a/0');
     renameSync(f.projectA, join(f.dir, 'away'));
     for (let i = 0; i < 50; i++) f.state.enqueue(`reply/b/${i}`, 102, `B${i}`);
@@ -47,7 +47,7 @@ test('promoted finals can lend slots while offline and stay durable when the res
 test('a topic awaiting repair lends slots without hiding reachable finals and notices', async () => {
   const f = await fixture();
   try {
-    for (let i = 0; i < 1000; i++) f.state.enqueue(`reply/a/${i}`, 101, 'A');
+    seedQueue(f.state, 1000, i => [`reply/a/${i}`, 101, 'A']);
     f.state.missingTopic(f.state.binding('thread-a')!);
     f.state.enqueue('reply/b', 102, 'B');
     f.state.enqueue('final/thread-b/new', 102, 'Final');
@@ -69,7 +69,7 @@ test('a confirmed widget prefix survives restart without taking a slot from an a
   try {
     state.installTopic('thread-a', 101, a, 'A');
     const binding = state.installTopic('thread-b', 102, b, 'B');
-    for (let i = 0; i < 1000; i++) state.enqueue(`reply/a/${i}`, 101, 'A');
+    seedQueue(state, 1000, i => [`reply/a/${i}`, 101, 'A']);
     renameSync(a, join(temp.dir, 'away'));
     const paused = [{ topicId: 101, projectCwd: a, sourceThreadId: 'thread-a', ownerNotice: false }];
     const parts = [1, 2].map(n => ({ method: 'sendWidget' as const, params: { html: String(n) } }));
@@ -109,7 +109,7 @@ for (const outcome of ['restored', 'revoked'] as const) test(`ordinary deliverie
   try {
     state.installTopic('thread-a', 101, a, 'A');
     state.installTopic('thread-b', 102, b, 'B');
-    for (const text of backlog) state.enqueue(`reply/${text}`, 101, text);
+    seedQueue(state, backlog.length, i => [`reply/${backlog[i]}`, 101, backlog[i]!]);
     assert.throws(() => state.enqueue('reply/B0', 102, 'B0'), /full/iu);
     renameSync(a, away);
     restart();

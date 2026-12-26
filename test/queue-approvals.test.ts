@@ -7,14 +7,14 @@ import { RpcError } from '../src/codex.js';
 import { DeliveryQueueFullError, State } from '../src/state.js';
 import { Outbox } from '../src/telegram.js';
 import { type RpcRequest } from '../src/types.js';
-import { fixture, message, messageBody } from './helpers.js';
+import { fixture, message, messageBody, seedQueue } from './helpers.js';
 
 const request: RpcRequest = { id: 'approval-b', method: 'item/commandExecution/requestApproval', params: {
   threadId: 'thread-b', turnId: 'turn-b', itemId: 'command-b', command: 'echo review-in-b', availableDecisions: ['accept', 'cancel'],
 } };
 
 function fillProject(state: State): void {
-  for (let i = 0; i < 1000; i++) state.enqueue(`reply/thread-a/${i}`, 101, 'Offline A');
+  seedQueue(state, 1000, i => [`reply/thread-a/${i}`, 101, 'Offline A']);
 }
 
 function fillOfflineProject(f: Awaited<ReturnType<typeof fixture>>, state: State): void {

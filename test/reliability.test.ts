@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { State } from '../src/state.js';
 import { Bridge } from '../src/bridge.js';
 import { Outbox } from '../src/telegram.js';
-import { fixture, message, messageBody } from './helpers.js';
+import { fixture, message, messageBody, seedQueue } from './helpers.js';
 import { type Json } from '../src/types.js';
 import { join } from 'node:path';
 
@@ -16,7 +16,7 @@ test('a final received at queue capacity survives a later completion and restart
     const original = new Bridge(f.bridge.config, state, f.codex, f.telegram);
     await original.discover();
     const topicId = state.binding('thread-a')!.topicId;
-    for (let index = 0; index < 1000; index++) state.enqueue(`filler/${index}`, topicId, 'Queued commentary');
+    seedQueue(state, 1000, i => [`filler/${i}`, topicId, 'Queued commentary']);
     const first = completed('first', 'FIRST IMPORTANT ANSWER');
     await original.notification('turn/completed', { threadId: 'thread-a', turn: first });
     // Another completed turn must not make the first answer unrecoverable.
