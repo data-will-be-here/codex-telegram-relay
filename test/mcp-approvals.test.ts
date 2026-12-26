@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Bridge } from '../src/bridge.js';
 import { array, object, string, type Json, type RpcRequest } from '../src/types.js';
-import { click, fixture, message, messageBody } from './helpers.js';
+import { approvalBody, click, fixture, message, messageBody } from './helpers.js';
 
 const request: RpcRequest = {
   id: 21, method: 'mcpServer/elicitation/request',
@@ -96,6 +96,109 @@ test('Railway itself can ask to deploy staged changes with an empty form and no 
     assert.match(messageBody(card), /Web.*Replicas/s);
     await f.bridge.update(click(1, button(card, 'Allow once')));
     assert.deepEqual(f.codex.writes, [{ method: 'respond', params: { id: 21, result: { action: 'accept', content: {} } } }]);
+  } finally { f.close(); }
+});
+
+test('MCP confirmation labels are displayed literally and cannot hide text behind Markdown', async () => {
+  const f = await fixture();
+  try {
+    const tool = '[review](https://example.test) **publish**';
+    const form = { ...request, params: { ...request.params, serverName: 'example',
+      _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: tool, tool_params: {} } } };
+    f.codex.pending.add(form.id);
+    await f.bridge.request(form); await f.drain();
+    assert.ok(messageBody(f.telegram.sent()[0]!).includes(tool));
+    assert.deepEqual(f.codex.writes, []);
+  } finally { f.close(); }
+});
+
+test('a Railway support confirmation with no input fields can be reviewed and answered once from /approvals', async () => {
+  const f = await fixture();
+  try {
+    f.codex.sessions[0]!.status = 'active';
+    const body = 'Open this private thread with Railway Support? Deployment failed\n\nPlease check **build** [3](https://example.test).';
+    const form = { ...request, params: { ...request.params, _meta: null, message: body } };
+    f.codex.pending.add(form.id);
+    await f.bridge.request(form);
+    await f.drain();
+    const first = f.telegram.sent()[0]!;
+    assert.ok(messageBody(first).includes(body));
+    assert.match(messageBody(first), /MCP server: railway/);
+    assert.doesNotMatch(JSON.stringify(first), /mcp-registration-scope/);
+    const stale = button(first, 'Allow once');
+    await f.bridge.update(message(1, 101, '/approvals'));
+    await f.drain();
+    const restored = f.telegram.sent().at(-1)!;
+    assert.ok(messageBody(restored).includes(body));
+    const allow = button(restored, 'Allow once');
+    assert.notEqual(allow, stale);
+    await f.bridge.update(click(2, stale));
+    await f.bridge.update(clickAt(3, allow, 1001));
+    assert.deepEqual(f.codex.writes, []);
+    await f.bridge.update(clickAt(4, allow, f.telegram.message));
+    await f.bridge.update(clickAt(5, allow, f.telegram.message));
+    assert.deepEqual(f.codex.writes, [{ method: 'respond', params: { id: 21, result: { action: 'accept', content: {} } } }]);
+  } finally { f.close(); }
+});
+
+test('a server confirmation shows the whole message and no private tool payload, even on manual recovery', async () => {
+  const f = await fixture();
+  try {
+    const body = 'Publish this update?\n\n' + 'Long public-facing explanation. '.repeat(130) + 'End of confirmation.';
+    const form = { ...request, params: { ...request.params, serverName: 'example', message: body,
+      requestedSchema: { type: 'object', properties: {}, required: [], additionalProperties: false, title: 'Review' },
+      _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'post', tool_params: { key: 'PRIVATE_ARGS' },
+        tool_params_display: ['PRIVATE_DISPLAY'] } } };
+    f.codex.pending.add(form.id);
+    await f.bridge.request(form); await f.drain();
+    const cards = f.telegram.sent();
+    assert.ok(cards.length > 1);
+    assert.ok(cards.map(approvalBody).join('').includes(body));
+    assert.ok(cards.every(card => !card.reply_markup));
+    assert.equal(f.codex.writes.length, 0);
+    await f.bridge.flushApproval();
+    const active = f.telegram.calls.find(c => c.method === 'editMessageReplyMarkup' &&
+      c.params.message_id === f.telegram.message && JSON.stringify(c.params.reply_markup).includes('Allow once'))!;
+    const original = button(active.params, 'Allow once');
+    await f.bridge.update(message(1, 101, '/approvals')); await f.drain();
+    assert.doesNotMatch(JSON.stringify(f.telegram.calls), /PRIVATE_|mcp-registration-scope/);
+    assert.equal(f.codex.writes.length, 0);
+    await f.bridge.update(clickAt(2, original, f.telegram.message));
+    assert.equal(f.codex.writes.length, 0);
+    f.codex.pending.delete(form.id);
+    await f.bridge.notification('serverRequest/resolved', { threadId: 'thread-a', requestId: form.id });
+    const closed = f.telegram.calls.findLast(c => c.method === 'editMessageText' && c.params.message_id === f.telegram.message);
+    assert.ok(closed && string(closed.params.text).length <= 4096);
+    assert.deepEqual(closed.params.reply_markup, { inline_keyboard: [] });
+  } finally { f.close(); }
+});
+
+test('credentials, hidden characters and field constraints cannot turn into one-click approvals', async () => {
+  const f = await fixture();
+  try {
+    const invalid = [
+      { message: 'Send? Authorization: Bearer PRIVATE_CREDENTIAL' },
+      { message: 'Confirm? https://example.test/?api_key=PRIVATE_VALUE' },
+      { message: 'Send? \u202ePRIVATE_BIDI' },
+      { message: 'PRIVATE_CHALLENGE', _meta: { sensitive: true } },
+      { message: 'PRIVATE_FLAG', sensitive: true },
+      { message: 'Use PRIVATE_SEED?', _meta: { tool_params: { auth: { password: 'PRIVATE_SEED' } } } },
+      { message: 'Check PRIVATE_DISPLAY?', _meta: { tool_params_display: [{ name: 'accessToken', value: 'PRIVATE_DISPLAY' }] } },
+      { message: 'PRIVATE_FIELD', requestedSchema: { type: 'object', properties: {}, required: ['name'] } },
+      { message: 'PRIVATE_FIELD', requestedSchema: { type: 'object', properties: {}, minProperties: 1 } },
+      { message: '   ' },
+      { message: 'Deploy the staged changes to Example / Test?', _meta: { opaque: true } },
+      { message: 'Allow Railway to run tool "accept-deploy"?' },
+      { message: 'Confirm deployment of Example?' },
+    ];
+    for (const [id, override] of invalid.entries()) {
+      f.codex.pending.add(id + 100);
+      await f.bridge.request({ ...request, id: id + 100, params: { ...request.params, _meta: null, ...override } });
+      await f.drain();
+    }
+    assert.equal(f.telegram.sent().length, invalid.length);
+    assert.doesNotMatch(JSON.stringify(f.telegram.calls), /PRIVATE_|Allow once/);
+    assert.equal(f.codex.writes.length, 0);
   } finally { f.close(); }
 });
 

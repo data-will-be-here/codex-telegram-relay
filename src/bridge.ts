@@ -901,8 +901,9 @@ export class Bridge {
       const current = this.state.binding(binding.threadId);
       if (this.closed || !this.codex.hasRequest(request.id) || current?.topicId !== binding.topicId || current.cwd !== binding.cwd) return;
       prompt.mcp = mcpReview(request.params, items);
-      if (prompt.mcp.supported) {
-        if (prompt.mcp.allow) prompt.options.set('a', { action: 'accept', content: {} });
+      if (request.params.mode === 'form') {
+        // Declining or cancelling a form requires no field values. Never synthesize an acceptance.
+        if (prompt.mcp.supported && prompt.mcp.allow) prompt.options.set('a', { action: 'accept', content: {} });
         prompt.options.set('d', { action: 'decline', content: null });
         prompt.options.set('c', { action: 'cancel', content: null });
       }
@@ -1278,7 +1279,8 @@ export class Bridge {
     if (!text) return;
     if (/^\/approvals(?:\s|$)/u.test(text)) {
       if (text !== '/approvals' || topicId === null) { this.notice(topicId, 'Send /approvals without arguments inside a session topic.'); return; }
-      const pending = [...this.prompts.values()].filter(p => p.approval && (p.options.size || p.missingDiff) && p.binding.topicId === topicId && this.pending(p));
+      const pending = [...this.prompts.values()].filter(p => p.approval && (p.mcp || p.options.size || p.missingDiff) &&
+        p.binding.topicId === topicId && this.pending(p));
       if (!pending.length) {
         const binding = this.state.topic(topicId);
         if (binding) {
@@ -1725,10 +1727,12 @@ export class Bridge {
       prompt.binding.topicId === binding.topicId && this.codex.hasRequest(prompt.request.id));
     if (!pending.length) return false;
     const actionable = pending.find(prompt => prompt.options.size && this.pending(prompt));
-    const prompt = actionable ?? pending[0]!;
-    const advice = actionable ? 'Choose a decision on its card or use /stop.' : 'See the request above or use /stop.';
+    const live = actionable ?? pending.find(prompt => this.pending(prompt));
+    const prompt = live ?? pending[0]!;
+    const advice = actionable ? 'Use the buttons on its card or /approvals to show it again.' :
+      live ? 'Use /approvals to see why this request is waiting.' : 'A decision was already submitted. Check for the tool result in this topic.';
     this.state.enqueue(`attention/mcp-wait/${prompt.approval!.identity}`, binding.topicId,
-      `Codex is waiting on an MCP request. Your message was not forwarded. ${advice}`);
+      `Codex is waiting on an MCP request. Your message was not forwarded. ${advice} Use /stop to interrupt the waiting turn.`);
     return true;
   }
 
@@ -1838,7 +1842,9 @@ export class Bridge {
   }
   private async editMcpCard(key: string, topicId: number, card: string, outcome: string): Promise<void> {
     try {
-      await this.screens.edit(key, topicId, outcome + '\n\n' + card.replace('\n\nWaiting for your decision.', ''),
+      // Only the last message of a multipart review owns the buttons. Never try to fit the whole review into its edit.
+      const summary = card.length > 3300 ? MCP_APPROVAL_TITLE : card.replace('\n\nWaiting for your decision.', '');
+      await this.screens.edit(key, topicId, outcome + '\n\n' + summary,
         { inline_keyboard: [] }, { kind: 'approval', title: MCP_APPROVAL_TITLE, widgets: false });
     } catch { /* The decision capability was already retired. */ }
     this.state.invalidateApprovalMarkup(key);
@@ -1866,7 +1872,7 @@ export class Bridge {
   }
   private approvalRecoveryNotice(prompt: Prompt): void {
     this.state.enqueue(`attention/approval-recovery/${prompt.approval!.deliveryKey}`, prompt.binding.topicId,
-      'Approval delivery was not confirmed. Use the button below or /approvals to show the pending approval again. This does not approve the command.',
+      'Approval delivery was not confirmed. Use the button below or /approvals to show the pending request again. No decision will be sent.',
       { inline_keyboard: [[{ text: 'Show approval again', callback_data: `ar:${prompt.approval!.deliveryKey.split('/').at(-1)}` }]] });
   }
   private async recoverApproval(prompt: Prompt): Promise<void> {
@@ -1893,6 +1899,9 @@ export class Bridge {
     this.prompts.set(token, { ...prompt, token, approval: { ...prompt.approval, deliveryKey: replacement.deliveryKey },
       approvalMarkup: prepared.markup, refreshing: false, refreshAfter: 0, refreshAttempts: 0 });
     if (replacement.messageId !== null) {
+      // Retire stale instructions as well as buttons, including an old /stop hint on a read-only card.
+      if (prompt.mcp) return this.editMcpCard(prompt.approval.deliveryKey, prompt.binding.topicId, MCP_APPROVAL_TITLE,
+        'This card has been replaced. Use /approvals to see current requests.');
       try { await this.telegram.call('editMessageReplyMarkup', { chat_id: this.config.ownerId, message_id: replacement.messageId, reply_markup: { inline_keyboard: [] } }); }
       catch { /* Old capability was retired atomically; an uneditable keyboard cannot submit a decision. */ }
     }
