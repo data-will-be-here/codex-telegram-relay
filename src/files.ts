@@ -5,6 +5,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { allowedSessionDirectory, privateDirectory, privateRead, readConfig, sessionDirectoryAccess, updateConfig, withConfigLock, type Config } from './config.js';
 import { withProjectHeader } from './format.js';
 import { TelegramError } from './telegram.js';
+import { type DeliveryLimit } from './delivery-limit.js';
 import { integer, object, displayName, type Binding, type Telegram } from './types.js';
 
 export const MAX_EXPORT_BYTES = 49_000_000;
@@ -73,6 +74,7 @@ export class Files {
   private db: DatabaseSync;
   private generation: string | undefined;
   private ownerId: number | undefined;
+  private deliveryLimit: DeliveryLimit | undefined;
   private busy = false;
   static setEnabled(home: string, enabled: boolean): Config {
     const config = updateConfig(home, current => {
@@ -113,8 +115,9 @@ export class Files {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   /** Only the singleton relay calls this after acquiring State's process lock. */
-  startWorker(ownerId: number): void {
+  startWorker(ownerId: number, deliveryLimit: DeliveryLimit): void {
     this.ownerId = ownerId;
+    this.deliveryLimit = deliveryLimit;
     this.generation = privateRead(join(this.home, 'relay.lock'));
     privateDirectory(join(this.home, 'outgoing'));
     this.db.exec('BEGIN IMMEDIATE');
@@ -205,10 +208,11 @@ export class Files {
   /** A separate consumer: awaiting a large upload never occupies the message sender. */
   async flushOne(telegram: Telegram, authorize: (binding: Binding) => Promise<boolean | 'unavailable'>, signal: AbortSignal): Promise<boolean> {
     if (this.busy || signal.aborted) return false;
-    if (!this.generation) throw new Error('Only the running relay file worker can upload.');
+    if (!this.generation || this.ownerId === undefined || !this.deliveryLimit) throw new Error('Only the running relay file worker can upload.');
     this.busy = true;
     try {
       this.cleanup();
+      if (this.deliveryLimit.uploadsPaused(this.ownerId)) return false;
       const job = this.db.prepare("SELECT * FROM file_jobs WHERE status='pending' AND retryAt<=? ORDER BY at LIMIT 1").get(Date.now()) as unknown as Job | undefined;
       if (!job) return false;
       let bytes: Buffer;
@@ -227,6 +231,8 @@ export class Files {
           return false;
         };
         if (!allowed() || !allowed(await authorize(job))) return true;
+        // A message may have received flood control while Codex was verifying the session.
+        if (this.deliveryLimit.uploadsPaused(this.ownerId)) return false;
         bytes = bytesFrom(this.snapshot(job.id));
         if (bytes.length !== job.size || digest(bytes) !== job.hash) throw new Error('Private export snapshot changed.');
         if (signal.aborted) return false;
@@ -252,8 +258,9 @@ export class Files {
           this.finish(job.id, 'sent', null, messageId);
         }
       } catch (error) {
-        if (error instanceof TelegramError && error.status === 429 && job.attempts < 3) {
-          this.db.prepare("UPDATE file_jobs SET status='pending',retryAt=? WHERE id=? AND status='sending'").run(Date.now() + Math.max(1, Math.min(error.retryAfter ?? 5, 3600)) * 1000, job.id);
+        const retryAt = error instanceof TelegramError && error.status === 429 ? this.deliveryLimit.defer(job.ownerId, error.retryAfter ?? 5) : undefined;
+        if (retryAt !== undefined && job.attempts < 3) {
+          this.db.prepare("UPDATE file_jobs SET status='pending',retryAt=? WHERE id=? AND status='sending'").run(retryAt, job.id);
           // A definitive 429 can arrive after revocation skipped this then-in-flight request.
           this.cleanup(true);
         } else if (error instanceof TelegramError && [400, 403, 413, 429].includes(error.status)) {

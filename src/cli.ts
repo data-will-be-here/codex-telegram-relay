@@ -159,7 +159,7 @@ async function start(args: string[]): Promise<void> {
   const outbox = new Outbox(state, telegram, config, 1100);
   const drafts = new Drafts(telegram, config.ownerId);
   const files = new Files(home);
-  files.startWorker(config.ownerId);
+  files.startWorker(config.ownerId, state.deliveryLimit);
   const uploadStop = new AbortController();
   let liveBridge: Bridge | undefined;
   let stopping = false;
@@ -177,7 +177,7 @@ async function start(args: string[]): Promise<void> {
         // Saved answers and controls always take priority over ephemeral previews.
         if (await liveBridge?.flushApproval()) continue;
         if (await outbox.flushOne()) continue;
-        if (Date.now() >= nextPreviewAt) {
+        if (Date.now() >= nextPreviewAt && state.deliveryLimit.retryAt(config.ownerId) <= Date.now()) {
           if (!widgetFirst && await liveBridge?.flushDraft()) { widgetFirst = true; nextPreviewAt = Date.now() + 1000; continue; }
           if (liveBridge && await outbox.flushWidget(liveBridge.widgetDelivery())) { widgetFirst = false; nextPreviewAt = Date.now() + 1000; continue; }
           if (await liveBridge?.flushDraft()) { widgetFirst = true; nextPreviewAt = Date.now() + 1000; continue; }

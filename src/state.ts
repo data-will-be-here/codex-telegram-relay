@@ -8,6 +8,7 @@ import { type ViewMode, type WidgetCard, type WidgetDelivery } from './widget-ty
 import { type FormattedText } from './format.js';
 import { type ScreenSpec } from './screen-types.js';
 import { type UpdateCache } from './updates.js';
+import { DeliveryLimit } from './delivery-limit.js';
 
 const MAX_ACTIVE_DELIVERIES = 1000;
 const MAX_PAUSED_DELIVERIES = 50;
@@ -97,6 +98,7 @@ export interface AgentRestartJob {
 export class State {
   private db: DatabaseSync;
   private deliveryAccess?: (context: DeliveryContext) => DirectoryAccess;
+  readonly deliveryLimit: DeliveryLimit;
   private databaseClosed = false;
   private lock: string;
   private lockValue: string;
@@ -122,6 +124,7 @@ export class State {
       const existingState = existsSync(path);
       if (existingState && (!lstatSync(path).isFile() || lstatSync(path).isSymbolicLink())) throw new Error('Invalid state database path.');
       this.db = new DatabaseSync(path);
+      this.deliveryLimit = new DeliveryLimit(this.db);
       chmodSync(path, 0o600);
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
         CREATE TABLE IF NOT EXISTS bindings(threadId TEXT PRIMARY KEY, topicId INTEGER NOT NULL UNIQUE, cwd TEXT NOT NULL, title TEXT NOT NULL, lastTurn TEXT);
@@ -163,6 +166,8 @@ export class State {
         UPDATE new_sessions SET status='uncertain' WHERE status='starting';
         UPDATE new_sessions SET status='failed' WHERE status='checking';
         UPDATE topic_operations SET status='uncertain' WHERE status='creating';
+        DELETE FROM replies WHERE inputId IN (SELECT id FROM incoming WHERE status='checking');
+        UPDATE incoming SET status='not_sent' WHERE status='checking';
         UPDATE incoming SET status='uncertain' WHERE status='dispatching';
         UPDATE turn_stops SET status='uncertain' WHERE status='requested';
         UPDATE outbox SET status='uncertain' WHERE status='sending';
@@ -207,8 +212,8 @@ export class State {
         this.db.exec('ALTER TABLE widget_cards ADD COLUMN pinRetryAt INTEGER NOT NULL DEFAULT 0');
       this.db.exec("UPDATE widget_cards SET pinStatus='uncertain' WHERE pinStatus='sending'");
       const interruptedWidgets = new Set(this.db.prepare("SELECT id FROM widget_cards WHERE delivery='sending' OR (? AND delivery='uncertain')").all(Number(legacyWidgets)).map(row => row.id));
-      // New installations start with Widgets; upgrades retain explicit or implicit Classic and legacy opt-ins.
-      this.db.prepare("INSERT OR IGNORE INTO settings(key,value) SELECT 'view',CASE WHEN ?=1 OR EXISTS(SELECT 1 FROM settings WHERE key LIKE 'view/%' AND value='widgets') THEN 'widgets' ELSE 'classic' END").run(Number(!existingState));
+      // Keep the saved global view. Without one, only a legacy per-session opt-in overrides Classic.
+      this.db.exec("INSERT OR IGNORE INTO settings(key,value) SELECT 'view',CASE WHEN EXISTS(SELECT 1 FROM settings WHERE key LIKE 'view/%' AND value='widgets') THEN 'widgets' ELSE 'classic' END");
       this.db.exec("DELETE FROM settings WHERE key LIKE 'view/%'");
       if (interruptedWidgets.size) this.setViewMode('classic');
       this.db.exec("UPDATE widget_cards SET delivery='uncertain',failure='restart-outcome-unknown' WHERE delivery='sending'; UPDATE widget_cards SET delivery='active' WHERE delivery='editing'; UPDATE widget_cards SET failure='legacy-outcome-unknown' WHERE delivery='uncertain' AND failure IS NULL");
@@ -471,7 +476,7 @@ export class State {
     this.db.prepare('UPDATE topic_operations SET status=?,retryAt=?,error=? WHERE threadId=? AND attempt=?').run(status, retryAt, error, threadId, attempt);
   }
   retryTopic(threadId: string): void {
-    this.db.prepare("UPDATE topic_operations SET status='missing',retryAt=0 WHERE threadId=? AND status!='creating'").run(threadId);
+    this.db.prepare("UPDATE topic_operations SET status='missing',retryAt=0 WHERE threadId=? AND status!='creating' AND retryAt<=?").run(threadId, Date.now());
   }
   missingTopic(binding: Binding): void {
     this.db.exec('BEGIN IMMEDIATE');
@@ -723,11 +728,19 @@ export class State {
     const value = this.db.prepare("SELECT value FROM settings WHERE key='offset'").get()?.value;
     return value === undefined ? undefined : Number(value);
   }
-  admit(id: number, topicId: number | null): boolean {
-    const result = this.db.prepare("INSERT OR IGNORE INTO incoming VALUES(?,?,'dispatching',?)").run(id, topicId, Date.now());
+  admit(id: number, topicId: number | null, checking = false): boolean {
+    const result = this.db.prepare('INSERT OR IGNORE INTO incoming VALUES(?,?,?,?)').run(id, topicId, checking ? 'checking' : 'dispatching', Date.now());
     return Number(result.changes) > 0;
   }
-  finish(id: number, status: 'done' | 'uncertain' | 'rejected'): void { this.db.prepare('UPDATE incoming SET status=? WHERE id=?').run(status, id); }
+  inputStatus(id: number): string | undefined {
+    const status = this.db.prepare('SELECT status FROM incoming WHERE id=?').get(id)?.status;
+    return typeof status === 'string' ? status : undefined;
+  }
+  beginInputWrite(id: number): void {
+    if (!this.db.prepare("UPDATE incoming SET status='dispatching' WHERE id=? AND status='checking'").run(id).changes)
+      throw new Error('Input is no longer awaiting dispatch.');
+  }
+  finish(id: number, status: 'done' | 'not_sent' | 'uncertain' | 'rejected'): void { this.db.prepare('UPDATE incoming SET status=? WHERE id=?').run(status, id); }
   inputReceivedAt(id: number): number | undefined {
     const at = this.db.prepare('SELECT at FROM incoming WHERE id=?').get(id)?.at;
     return typeof at === 'number' ? at : undefined;
@@ -945,10 +958,10 @@ export class State {
     // A disconnected volume can occupy the entire active queue. While it is offline,
     // select the next reachable item directly, including deferred finals, without
     // changing paused rows or their retry deadlines.
-    if (!paused.length) this.db.exec(`UPDATE outbox SET status='pending',parked=0 WHERE id IN (
-      SELECT id FROM outbox WHERE status='deferred' ORDER BY CASE WHEN key LIKE 'attention/%' THEN 0 ELSE 1 END,id
+    if (!paused.length) this.db.prepare(`UPDATE outbox SET status='pending',parked=0 WHERE id IN (
+      SELECT id FROM outbox WHERE status='deferred' AND retryAt<=? ORDER BY CASE WHEN key LIKE 'attention/%' THEN 0 ELSE 1 END,id
       LIMIT MAX(0,${MAX_ACTIVE_DELIVERIES}-(SELECT count(*) FROM outbox WHERE ${OCCUPIED_SQL}))
-    )`);
+    )`).run(Date.now());
     const reachable = `(${OWNER_NOTICE_SQL} OR NOT EXISTS (
       SELECT 1 FROM json_each(?) p WHERE p.value->>'topicId' IS outbox.topicId AND p.value->>'projectCwd' IS outbox.projectCwd
         AND p.value->>'sourceThreadId' IS outbox.sourceThreadId
@@ -985,10 +998,10 @@ export class State {
   saveRichPlan(id: number, parts: RichDeliveryPart[]): void {
     this.db.prepare("UPDATE outbox SET richPlan=? WHERE id=? AND status='sending'").run(JSON.stringify(parts), id);
   }
-  pauseTextDelivery(id: number, parts: RichDeliveryPart[], nextPart: number, messageId: number | null): void {
+  pauseTextDelivery(id: number, parts: RichDeliveryPart[], nextPart: number, messageId: number | null, retryAt = 0): void {
     // Freeze the actual chunk boundaries (including any entity fallback) together with the cursor.
-    this.db.prepare(`UPDATE outbox SET richPlan=?,nextPart=?,messageId=?,status=${REQUEUE_SQL} WHERE id=? AND status='sending'`)
-      .run(JSON.stringify(parts), nextPart, messageId, id);
+    this.db.prepare(`UPDATE outbox SET richPlan=?,nextPart=?,messageId=?,retryAt=?,status=${REQUEUE_SQL} WHERE id=? AND status='sending'`)
+      .run(JSON.stringify(parts), nextPart, messageId, retryAt, id);
   }
   private queueFinalPin(row: Record<string, unknown> | undefined, messageId: number, pin: { ownerId: number; context: DeliveryContext }): void {
     if (!row || messageId < 1 || typeof row.topicId !== 'number' || typeof row.projectCwd !== 'string' || typeof row.sourceThreadId !== 'string' ||
@@ -1011,7 +1024,8 @@ export class State {
   acceptRichPart(id: number, index: number, messageId: number | null, pin?: { ownerId: number; context: DeliveryContext }): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const changed = this.db.prepare("UPDATE outbox SET nextPart=?,messageId=? WHERE id=? AND status='sending' AND nextPart=?").run(index + 1, messageId, id, index).changes;
+      // Another operation can report the topic missing while this confirmed part is in flight.
+      const changed = this.db.prepare("UPDATE outbox SET nextPart=?,messageId=? WHERE id=? AND status IN ('sending','blocked') AND nextPart=?").run(index + 1, messageId, id, index).changes;
       if (changed && index === 0 && messageId !== null && pin) this.rememberFinalPin(id, messageId, pin);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
@@ -1074,7 +1088,7 @@ export class State {
     this.db.prepare("DELETE FROM turn_stops WHERE status='completed' AND at<?").run(Date.now() - 7 * 24 * 60 * 60_000);
     const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
     this.db.prepare('DELETE FROM file_proposals WHERE at<?').run(cutoff);
-    this.db.prepare("DELETE FROM incoming WHERE at<? AND status IN ('done','rejected')").run(cutoff);
+    this.db.prepare("DELETE FROM incoming WHERE at<? AND status IN ('done','rejected','not_sent')").run(cutoff);
     this.db.prepare("DELETE FROM agent_restarts WHERE json_extract(payload,'$.at')<? AND status IN ('sent','failed','dismissed')").run(cutoff);
     // The sent recovery card identifies both the attempt and the message allowed to recover it.
     this.db.prepare(`DELETE FROM outbox

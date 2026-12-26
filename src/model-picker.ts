@@ -96,8 +96,13 @@ export class ModelPicker {
         menu.actions.clear(); menu.token = '';
         writing = true;
         await this.codex.updateSettings(menu.binding.threadId, action.settings);
-        this.state.rememberSelection(this.ownerId, { model: action.settings });
-        await this.complete(menu, `Selected: ${fresh.name} · ${action.text}.\nSaved for all following requests in this session and as the default for /new.${object(currentThread.status).type === 'active' ? '\nThe current response will finish with its previous settings.' : ''}`);
+        // Codex has already confirmed the settings for this session.
+        let result = 'Saved for all following requests in this session and as the default for /new.';
+        try { this.state.rememberSelection(this.ownerId, { model: action.settings }); }
+        catch { result = 'Applied for following requests in this session. Could not save this selection as the default for /new.'; }
+        const active = object(currentThread.status).type === 'active' ? '\nThe current response will finish with its previous settings.' : '';
+        try { await this.complete(menu, `Selected: ${fresh.name} · ${action.text}.\n${result}${active}`); }
+        catch { console.error('Codex applied the model settings, but the relay could not report the result.'); }
         return 'done';
       }
       if (action.kind === 'model') { menu.selected = action.model; menu.page = 0; }

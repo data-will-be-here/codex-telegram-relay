@@ -108,6 +108,7 @@ test('pin authorization rechecks the original topic after its native await', asy
 test('a crash during pinning stays uncertain after SQLite reopen and payload updates do not rearm it', () => {
   const temp = temporary(); const project = join(temp.dir, 'project'); mkdirSync(project); let state = new State(join(temp.dir, 'private'));
   try {
+    state.setViewMode('widgets');
     const card = { id: 'pin-card', token: 'token', generation: 'generation', binding: { threadId: 'thread', topicId: 101, cwd: project, title: 'Project', lastTurn: null },
       turnId: 'turn', view: 'widgets' as const, revision: 1, createdAt: Date.now(), snapshot: { status: 'working' as const, startedAt: null, finishedAt: null, updatedAt: Date.now(), plan: null, activities: [] } };
     state.saveWidget(card); state.widgetDelivered(card.id, 1, 123, Date.now()); assert.equal(state.claimWidgetPin(card.id, 123), true);

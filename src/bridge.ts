@@ -61,12 +61,23 @@ function isAsyncAnswer(item: Json): boolean {
     !!string(item.id) && !!string(item.text).trim() && moderation.moderated !== true && object(moderation.display).mode !== 'hide';
 }
 
+function hasAttachment(message: Json): boolean {
+  return ['photo', 'document', 'voice', 'audio', 'video', 'video_note', 'animation'].some(key => message[key]);
+}
+
+// Only local checks can supply details for a persisted notice. Native errors may quote private input.
+class InputCheckError extends RpcError {
+  constructor(reason: string) { super(reason + ' No instruction was sent.', false); }
+}
+
 export class Bridge {
   // A fresh identity on every attach invalidates pending checks even when the thread ID is reused.
   private attached = new Map<string, symbol>();
   private agentSubscriptions = new Map<string, string>();
   private observedUnmaterialized = new Set<string>();
   private prompts = new Map<string, Prompt>();
+  // Only live input stages, never command content. A native acknowledgement survives later local errors.
+  private inputStages = new Map<number, 'checking' | 'dispatching' | 'accepted'>();
   private finals = new Map<string, string>();
   private completing = new Set<string>();
   private fileChanges = new Map<string, unknown[]>();
@@ -1081,6 +1092,7 @@ export class Bridge {
       prompt.refreshAfter = Infinity; return true;
     }
     if (receipt.status === 'sent' && JSON.stringify(receipt.markup) === JSON.stringify(prompt.approvalMarkup)) return false;
+    if (receipt.status === 'sent' && this.state.deliveryLimit.retryAt(this.config.ownerId) > Date.now()) return false;
     prompt.refreshing = true;
     this.approvalRefreshAt = Date.now() + 1000;
     let editing = false;
@@ -1088,6 +1100,7 @@ export class Bridge {
       if (!await this.promptAllowed(prompt)) { await this.clearPrompt(prompt); return true; }
       if (this.prompts.get(prompt.token) !== prompt || !this.pending(prompt)) return false;
       if (receipt.status === 'held') return this.state.approvalMarkup(key, prompt.approvalMarkup, prompt.token);
+      if (this.state.deliveryLimit.retryAt(this.config.ownerId) > Date.now()) return false;
       try {
         editing = true;
         await this.telegram.call('editMessageReplyMarkup', { chat_id: this.config.ownerId, message_id: receipt.messageId, reply_markup: prompt.approvalMarkup });
@@ -1101,6 +1114,7 @@ export class Bridge {
       this.state.approvalMarkup(key, prompt.approvalMarkup, prompt.token);
       prompt.refreshAttempts = 0;
     } catch (error) {
+      const retryAt = error instanceof TelegramError && error.status === 429 ? this.state.deliveryLimit.defer(this.config.ownerId, error.retryAfter ?? 2) : undefined;
       const binding = this.state.binding(prompt.binding.threadId);
       if (this.prompts.get(prompt.token) !== prompt || !this.pending(prompt) ||
           binding?.topicId !== prompt.binding.topicId || binding.cwd !== prompt.binding.cwd) return true;
@@ -1110,8 +1124,7 @@ export class Bridge {
         prompt.refreshAfter = Infinity;
       } else {
         prompt.refreshAttempts = Math.min((prompt.refreshAttempts ?? 0) + 1, 5);
-        const seconds = error instanceof TelegramError && error.status === 429 ? Math.min(Math.max(error.retryAfter ?? 2, 1), 60) : Math.min(2 ** prompt.refreshAttempts, 30);
-        prompt.refreshAfter = Date.now() + seconds * 1000;
+        prompt.refreshAfter = retryAt ?? Date.now() + Math.min(2 ** prompt.refreshAttempts, 30) * 1000;
         this.approvalRefreshAt = prompt.refreshAfter;
       }
     } finally {
@@ -1164,7 +1177,14 @@ export class Bridge {
       this.state.advance(id); return;
     }
     const topic = integer(message.message_thread_id) ?? null;
-    if (!this.state.admit(id, topic)) { this.state.advance(id); return; }
+    const text = string(message.text).trim();
+    const replyId = integer(object(message.reply_to_message).message_id);
+    // Buttons, slash commands and pending renames keep their own conservative operation journals.
+    const inputBinding = topic !== null && !Object.keys(callback).length && !text.startsWith('/') &&
+      (!!text || hasAttachment(message)) && !this.state.waitingTopicRenameMenu(topic) &&
+      !(replyId && this.state.topicRenameReply(topic, replyId)) ? this.state.topic(topic) : undefined;
+    if (!this.state.admit(id, topic, !!inputBinding)) { this.state.advance(id); return; }
+    if (inputBinding) this.inputStages.set(id, 'checking');
     let acceptedInput = false;
     try {
       if (Object.keys(callback).length && string(callback.data).startsWith('tr:')) {
@@ -1207,14 +1227,35 @@ export class Bridge {
       }
       if (Object.keys(callback).length) await this.callback(callback, message, topic, id);
       else acceptedInput = await this.message(message, topic, id) === true;
-      this.state.finish(id, 'done');
+      if (this.inputStages.get(id) !== 'accepted') this.state.finish(id, 'done');
     } catch (error) {
-      if (error instanceof AttachmentError) { this.state.finish(id, 'rejected'); this.notice(topic, error.message); return; }
-      if (error instanceof RpcError && !error.uncertain) { this.state.finish(id, 'rejected'); this.notice(topic, error.message + '\nNo instruction was accepted. You can retry after resolving this issue.'); return; }
-      this.state.finish(id, 'uncertain');
-      this.notice(topic, '⚠️ Delivery could not be confirmed. Do not resend yet. After reconnection, check this topic for replies and use /approvals or /questions to check for pending requests. These checks cannot confirm delivery.');
-      throw error;
-    } finally { this.state.advance(id); }
+      const stage = this.inputStages.get(id);
+      const notify = (text: string): void => {
+        if (inputBinding) this.state.enqueue(`attention/input-status/${id}`, topic, text, null, inputBinding.cwd, inputBinding.threadId);
+        else this.notice(topic, text);
+      };
+      if (stage === 'checking') {
+        this.state.finish(id, 'not_sent');
+        notify(error instanceof AttachmentError || error instanceof InputCheckError ? error.message :
+          'No instruction was sent. Check the relay connection and try again.');
+        return;
+      }
+      if (stage === 'accepted') {
+        if (this.state.inputStatus(id) !== 'done') this.state.finish(id, 'done');
+        notify('Codex accepted your instruction, but the relay could not finish tracking its reply. Check the conversation in Codex before repeating it.');
+        acceptedInput = true;
+      } else {
+        if (error instanceof AttachmentError && !stage) { this.state.finish(id, 'rejected'); this.notice(topic, error.message); return; }
+        if (error instanceof RpcError && !error.uncertain) {
+          this.state.finish(id, 'rejected');
+          notify((stage ? 'Codex did not accept the request.' : error.message) + '\nNo instruction was accepted. You can retry after resolving this issue.');
+          return;
+        }
+        this.state.finish(id, 'uncertain');
+        notify('⚠️ Delivery could not be confirmed. Do not resend yet. After reconnection, check this topic for replies and use /approvals or /questions to check for pending requests. These checks cannot confirm delivery.');
+        throw error;
+      }
+    } finally { this.inputStages.delete(id); this.state.advance(id); }
     if (acceptedInput) await this.reactToInput(message);
   }
 
@@ -1230,7 +1271,7 @@ export class Bridge {
 
   private async message(message: Json, topicId: number | null, inputId: number): Promise<boolean | void> {
     if (await this.topicRenames.message(message, topicId)) return;
-    if (['photo', 'document', 'voice', 'audio', 'video', 'video_note', 'animation'].some(key => message[key])) {
+    if (hasAttachment(message)) {
       return this.mediaMessage(message, topicId, inputId);
     }
     const text = string(message.text).trim();
@@ -1596,8 +1637,9 @@ export class Bridge {
           if (saved) this.state.clearQuestionAnswers(saved.key);
           await this.clearPrompt(prompt);
         } catch (error) {
-          const rejected = error instanceof RpcError && !error.uncertain;
-          this.state.finishAsyncAnswer(prompt.binding.threadId, prompt.asyncCallId, rejected ? 'rejected' : 'uncertain');
+          const stage = this.inputStages.get(inputId);
+          const rejected = stage === 'checking' || stage !== 'accepted' && error instanceof RpcError && !error.uncertain;
+          this.state.finishAsyncAnswer(prompt.binding.threadId, prompt.asyncCallId, rejected ? 'rejected' : stage === 'accepted' ? 'accepted' : 'uncertain');
           if (!rejected) await this.clearPrompt(prompt);
           if (!rejected && saved) this.state.clearQuestionAnswers(saved.key);
           throw error;
@@ -1698,18 +1740,18 @@ export class Bridge {
       !this.closed && !this.closingSessions.has(binding.threadId) && !this.state.archivedSession(binding.threadId) && !this.state.resettingTopic(binding.topicId) &&
       this.state.binding(binding.threadId)?.topicId === binding.topicId && this.state.binding(binding.threadId)?.cwd === binding.cwd &&
       !this.config.ignoredThreadIds?.includes(binding.threadId);
-    if (!current()) throw new RpcError('This topic is switching conversations. Wait for completion; no instruction was sent.', false);
+    if (!current()) throw new InputCheckError('This topic is switching conversations. Wait for completion.');
     if (!requireIdle && this.mcpBlocksInput(binding)) return false;
     const thread = await this.codex.read(binding.threadId);
-    if (!this.allowed(string(thread.cwd), binding.threadId)) throw new RpcError('Native session moved outside configured roots.', false);
+    if (!this.allowed(string(thread.cwd), binding.threadId)) throw new InputCheckError('Native session moved outside configured roots.');
     if (!current() || thread.id !== binding.threadId || thread.cwd !== binding.cwd || thread.parentThreadId || thread.ephemeral === true ||
-        thread.canAcceptDirectInput === false) throw new RpcError('Native session or topic changed. No instruction was sent.', false);
+        thread.canAcceptDirectInput === false) throw new InputCheckError('Native session or topic changed.');
     const status = string(object(thread.status).type);
     if (status === 'active') {
       if (requireIdle) throw new RpcError('A new root turn has started. No replacement instruction was sent.', false);
       const turn = (await this.codex.turns(binding.threadId)).find(t => t.status === 'inProgress');
-      if (!current()) throw new RpcError('The topic changed. No instruction was sent.', false);
-      if (!string(turn?.id)) throw new RpcError('The active turn could not be identified safely. Check Codex before retrying.', false);
+      if (!current()) throw new InputCheckError('The topic changed.');
+      if (!string(turn?.id)) throw new InputCheckError('The active turn could not be identified safely. Check Codex before retrying.');
       if (this.mcpBlocksInput(binding)) return false;
       await this.awaitAssistant(binding.threadId, inputId, string(turn?.id), () => this.codex.steer(binding.threadId, string(turn?.id), prompt),
         taskTitle(array(turn?.items)) ?? taskTitle([{ type: 'userMessage', content: typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt }]));
@@ -1719,16 +1761,16 @@ export class Bridge {
       // Codex can retain the previous turn's failure status until the next user turn.
       const turns = await this.codex.turns(binding.threadId, 3000);
       if (turns[0]?.status !== 'failed' || !string(turns[0].id) || turns.some(turn => turn.status === 'inProgress')) {
-        throw new RpcError('Codex reports a session error and the previous turn could not be verified as failed.', false);
+        throw new InputCheckError('Codex reports a session error and the previous turn could not be verified as failed.');
       }
       const fresh = await this.codex.read(binding.threadId, 3000);
       if (!current() || !this.attached.has(binding.threadId) || this.state.topicOperation(binding.threadId) || fresh.id !== binding.threadId ||
           fresh.cwd !== binding.cwd || !this.allowed(binding.cwd, binding.threadId) || fresh.parentThreadId || fresh.ephemeral === true ||
           fresh.canAcceptDirectInput !== true || !['cli', 'vscode', 'appServer'].includes(string(fresh.source)) ||
           !['systemError', 'idle'].includes(string(object(fresh.status).type))) {
-        throw new RpcError('The session changed while checking the failed turn. Send again once the session is available.', false);
+        throw new InputCheckError('The session changed while checking the failed turn. Send again once the session is available.');
       }
-    } else if (status !== 'idle') throw new RpcError('This session is not ready. Open it in Codex before retrying.', false);
+    } else if (status !== 'idle') throw new InputCheckError('This session is not ready. Open it in Codex before retrying.');
 
     if (expected) {
       const turns = await this.codex.turns(binding.threadId);
@@ -1747,8 +1789,17 @@ export class Bridge {
   private async awaitAssistant(threadId: string, inputId: number, turnId: string | null, write: () => Promise<unknown>, task?: string): Promise<void> {
     const binding = this.state.binding(threadId);
     this.state.awaitReply(threadId, inputId, turnId);
+    const tracked = this.inputStages.get(inputId) === 'checking';
     try {
+      if (tracked) {
+        this.state.beginInputWrite(inputId);
+        this.inputStages.set(inputId, 'dispatching');
+      }
       const result = object(await write());
+      if (tracked) {
+        this.inputStages.set(inputId, 'accepted');
+        this.state.finish(inputId, 'done');
+      }
       const acceptedTurn = string(object(result.turn).id) || string(result.turnId);
       if (acceptedTurn) this.state.replyTurn(threadId, inputId, acceptedTurn);
       const current = this.state.binding(threadId);
@@ -1758,7 +1809,10 @@ export class Bridge {
         this.state.rememberTask(threadId, knownTurn, task, current.taskTurnId === binding.taskTurnId || current.taskTurnId === knownTurn);
         this.widgets.refreshTask(this.state.turnBinding(current, knownTurn), knownTurn);
       }
-    } catch (error) { this.state.clearReply(threadId, inputId); throw error; }
+    } catch (error) {
+      if (this.inputStages.get(inputId) !== 'accepted') this.state.clearReply(threadId, inputId);
+      throw error;
+    }
   }
   private promptKey(prompt: Prompt): string { return prompt.approval?.deliveryKey ?? `prompt/${this.generation}/${prompt.token}/${prompt.index}`; }
   private async clearPrompt(prompt: Prompt, outcome = 'Request closed in Codex.'): Promise<void> {

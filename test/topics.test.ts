@@ -147,16 +147,24 @@ test('a definite creation rejection waits for explicit retry and never stops oth
   } finally { f.close(); }
 });
 
-test('rate-limited topic creation waits until retry_after rather than retrying each discovery', async () => {
+test('discovery and explicit repair respect the full Telegram deadline while an existing topic can be bound', async t => {
   const f = setup();
   try {
-    f.telegram.call = async () => { throw new TelegramError('Too Many Requests', 429, 60); };
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
+    f.telegram.call = async () => { throw new TelegramError('Too Many Requests', 429, 125); };
     await f.topics.ensure({ id: 'thread-a', cwd: f.temp.dir });
+    await f.topics.ensure({ id: 'thread-b', cwd: f.temp.dir });
     assert.equal(f.state.topicOperation('thread-a')?.status, 'retry');
     let attempts = 0;
     f.telegram.call = async () => { attempts++; return { message_thread_id: 101 }; };
     assert.equal(await f.topics.ensure({ id: 'thread-a', cwd: f.temp.dir }), undefined);
+    now += 60_001;
+    await assert.rejects(f.topics.retry('thread-a'), /65 seconds.*\/bind/u);
+    assert.equal(f.topics.bind('thread-b', 202).topicId, 202);
+    now += 64_998;
+    await assert.rejects(f.topics.retry('thread-a'), /1 second\b/u);
     assert.equal(attempts, 0);
+    now++;
     assert.ok(await f.topics.retry('thread-a'));
     assert.equal(attempts, 1);
   } finally { f.close(); }

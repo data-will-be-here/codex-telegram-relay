@@ -15,7 +15,7 @@ interface Scenario {
   badConfig?: boolean;
   rejectBot?: boolean;
   webhook?: string;
-  state?: 'legacy' | 'corrupt';
+  state?: 'legacy' | 'stored' | 'expired' | 'corrupt';
 }
 
 function diagnose(options: Scenario = {}) {
@@ -40,6 +40,25 @@ function diagnose(options: Scenario = {}) {
           CREATE TABLE incoming(status TEXT); INSERT INTO incoming VALUES ('uncertain'),('dispatching');
           CREATE TABLE outbox(status TEXT); INSERT INTO outbox VALUES ('pending'),('deferred'),('sent'),('sending');
           CREATE TABLE file_jobs(status TEXT); INSERT INTO file_jobs VALUES ('uncertain'),('preparing'),('sending');`);
+      } finally { db.close(); }
+    } else if (options.state === 'stored' || options.state === 'expired') {
+      const db = new DatabaseSync(file);
+      const now = Date.now();
+      try {
+        db.exec(`PRAGMA journal_mode=WAL;
+          CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+          INSERT INTO settings VALUES ('deliveryRetry/987654321', '${options.state === 'expired' ? now - 1 : now + 120_000}'),
+            ('deliveryRetry/876543210', '${now + 600_000}');
+          CREATE TABLE incoming(status TEXT);
+          INSERT INTO incoming VALUES ('not_sent'), ('not_sent'), ('rejected'), ('uncertain'), ('checking'), ('dispatching'), ('done');
+          CREATE TABLE outbox(status TEXT, at INTEGER);
+          INSERT INTO outbox VALUES ('sent', 1), ('deferred', ${now - 125 * 60_000}), ('held', ${now - 30_000});
+          CREATE TABLE pending_finals(turnId TEXT); INSERT INTO pending_finals VALUES ('PRIVATE_TURN');
+          CREATE TABLE file_jobs(status TEXT, at INTEGER);
+          INSERT INTO file_jobs VALUES ('uncertain', 1), ('preparing', ${now - 5 * 60_000});
+          CREATE TABLE widget_answers(text TEXT); INSERT INTO widget_answers VALUES ('PRIVATE_é');
+          CREATE TABLE new_sessions(status TEXT, payload TEXT); INSERT INTO new_sessions VALUES ('failed', '{"id":"PRIVATE_SESSION"}');
+          CREATE TABLE topic_rename_menus(closed INTEGER); INSERT INTO topic_rename_menus VALUES (1), (0);`);
       } finally { db.close(); }
     } else if (options.state === 'corrupt') writeFileSync(file, 'PRIVATE_DB_MARKER');
     const files = readdirSync(home).sort();
@@ -117,6 +136,32 @@ test('doctor reads a pre-upgrade queue without migrating it or changing its rece
   assert.match(result.output, /Files: 1 pending, 1 uncertain/u);
   assert.match(result.output, /In progress or interrupted: 3/u);
   assert.match(result.output, /[Cc]heck Telegram and Codex before retrying/u);
+  assert.match(result.output, /Outbox: 4 rows, oldest pending unavailable/u);
+  assert.match(result.output, /File jobs: 3 rows, oldest pending unavailable/u);
+});
+
+test('doctor --redact reports only storage aggregates, pending ages and incoming outcomes', () => {
+  const result = diagnose({ state: 'stored', args: ['--redact'] });
+  assert.equal(result.exit, 0, result.output);
+  assert.match(result.output, /SQLite: [1-9]\d* bytes, WAL: 0 bytes/u);
+  assert.match(result.output, /Incoming: 2 not_sent, 1 rejected, 1 uncertain/u);
+  assert.match(result.output, /In progress or interrupted: 2/u);
+  assert.match(result.output, /Messages: 3 pending, 1 uncertain/u);
+  assert.match(result.output, /Outbox: 3 rows, oldest pending 2h/u);
+  assert.match(result.output, /Pending finals without timestamps: 1/u);
+  assert.match(result.output, /File jobs: 2 rows, oldest pending 5m/u);
+  assert.match(result.output, /Cached replies: 1 \(10 text bytes\)/u);
+  assert.match(result.output, /Session creation records: 1, closed rename menus: 1/u);
+  const pause = /Delivery paused: (\d+) seconds remaining/u.exec(result.output);
+  assert.ok(pause && Number(pause[1]) > 0 && Number(pause[1]) <= 120);
+  assert.doesNotMatch(result.output, /PRIVATE_|private_bot|987654321|876543210/u);
+  assert.ok(!result.output.includes(result.dir));
+});
+
+test('doctor omits expired delivery pauses and pauses belonging to a different owner', () => {
+  const result = diagnose({ state: 'expired', args: ['--redact'] });
+  assert.equal(result.exit, 0, result.output);
+  assert.doesNotMatch(result.output, /Delivery paused:|987654321|876543210/u);
 });
 
 test('doctor still checks both services when queue totals cannot be read', () => {
@@ -125,7 +170,7 @@ test('doctor still checks both services when queue totals cannot be read', () =>
   assert.match(result.output, /Queues: unavailable/u);
   assert.match(result.output, /Native shared-daemon connection: OK/u);
   assert.match(result.output, /Bot API: OK/u);
-  assert.doesNotMatch(result.output, /PRIVATE_DB_MARKER|0 pending/u);
+  assert.doesNotMatch(result.output, /PRIVATE_DB_MARKER|0 pending|SQLite:|Outbox:/u);
 });
 
 test('doctor --redact warns about unreadable metadata and counts the remaining session', () => {

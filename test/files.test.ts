@@ -20,7 +20,7 @@ async function setup() {
   const config: Config = { version: 1, ownerId: 42, roots: [f.projectA, f.projectB], codexBinary: process.execPath, outgoingFiles: true };
   const save = (): void => writeFileSync(join(home, 'config.json'), JSON.stringify(config), { mode: 0o600 });
   save();
-  const files = new Files(home); files.startWorker(42);
+  const files = new Files(home); files.startWorker(42, f.state.deliveryLimit);
   const path = join(f.projectA, 'demo.txt'); writeFileSync(path, 'synthetic demo');
   const calls: { method: string; params: Json; name: string; bytes: Buffer }[] = [];
   const telegram: Telegram = {
@@ -335,19 +335,20 @@ test('crash recovery marks sending uncertain, expires old pending and preserves 
     const db = new DatabaseSync(join(f.home, 'state.sqlite'));
     db.prepare("UPDATE file_jobs SET status='sending' WHERE id=?").run(sent.id);
     db.prepare('UPDATE file_jobs SET at=? WHERE id=?').run(Date.now() - 11 * 60_000, expired.id); db.close();
-    f.files.startWorker(42);
+    f.files.startWorker(42, f.state.deliveryLimit);
     assert.equal(f.files.status(sent.id).status, 'uncertain'); assert.equal(f.files.status(expired.id).status, 'rejected');
     await f.flush(); assert.equal(f.files.status(pending.id).status, 'sent'); assert.equal(f.calls.length, 1);
   } finally { f.close(); }
 });
 
-test('429 retains an unsent snapshot with a cooldown; 400 rejects and never falls back blindly', async () => {
+test('429 retains an unsent snapshot with a cooldown; 400 rejects and never falls back blindly', async t => {
   const f = await setup();
   try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
     const result = f.files.enqueue({ path: f.path, session: 'thread-a' });
     await f.flush({ ...f.telegram, upload: async () => { throw new TelegramError('rate', 429, 60); } });
     assert.equal(f.files.status(result.id).status, 'pending'); assert.equal(await f.flush(), false);
-    const db = new DatabaseSync(join(f.home, 'state.sqlite')); db.exec('UPDATE file_jobs SET retryAt=0'); db.close();
+    now += 60_000;
     await f.flush({ ...f.telegram, upload: async () => { throw new TelegramError('bad file', 400); } });
     assert.equal(f.files.status(result.id).status, 'rejected'); assert.equal(await f.flush(), false);
   } finally { f.close(); }
@@ -385,16 +386,17 @@ test('export preferences report the saved state even when queue cleanup fails', 
   } finally { f.close(); }
 });
 
-test('disabling and re-enabling export during a 429 cooldown does not revive the upload after restart', async () => {
+test('disabling and re-enabling export during a 429 cooldown does not revive the upload after restart', async t => {
   const f = await setup();
   try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
     const request = { path: f.path, session: 'thread-a' };
     const old = f.files.enqueue(request);
     await f.flush({ ...f.telegram, upload: async () => { throw new TelegramError('rate', 429, 60); } });
     assert.equal(f.files.status(old.id).status, 'pending');
     setExport(f.home, 'disable');
     setExport(f.home, 'enable');
-    f.files.startWorker(42);
+    f.files.startWorker(42, f.state.deliveryLimit);
     const db = new DatabaseSync(join(f.home, 'state.sqlite'));
     try { db.exec('UPDATE file_jobs SET retryAt=0'); } finally { db.close(); }
     await f.flush();
@@ -402,8 +404,81 @@ test('disabling and re-enabling export during a 429 cooldown does not revive the
     assert.equal(f.files.status(old.id).status, 'rejected');
     assert.deepEqual(readdirSync(join(f.home, 'outgoing')), []);
     const fresh = f.files.enqueue({ ...request, requestId: 'fresh-export' });
+    assert.equal(await f.flush(), false);
+    now += 60_000;
     await f.flush();
     assert.equal(f.files.status(fresh.id).status, 'sent');
+    assert.equal(f.calls.length, 1);
+  } finally { f.close(); }
+});
+
+test('upload flood control survives worker restart and lets urgent chat messages go first', async t => {
+  const f = await setup();
+  try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
+    const first = f.files.enqueue({ path: f.path, session: 'thread-a' });
+    await f.flush({ ...f.telegram, upload: async () => { throw new TelegramError('rate', 429, 120); } });
+    f.files.startWorker(42, f.state.deliveryLimit);
+    f.state.enqueue('attention/other', 102, 'Priority');
+    now += 119_999;
+    await f.drain();
+    assert.equal(f.messages.sent().length, 0);
+    assert.equal(await f.flush(), false);
+    now++;
+    assert.equal(await f.flush(), false);
+    await f.drain();
+    assert.equal(f.messages.sent().length, 1);
+    assert.ok(await f.flush());
+    assert.equal(f.files.status(first.id).status, 'sent');
+  } finally { f.close(); }
+});
+
+test('a message 429 during file authorization pauses the claim and preserves the original ten-minute expiry', async t => {
+  const f = await setup();
+  try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
+    const request = f.files.enqueue({ path: f.path, session: 'thread-a' });
+    const call = f.messages.call.bind(f.messages);
+    let attempts = 0;
+    f.messages.call = async (method, params) => {
+      if (method === 'sendMessage' && ++attempts === 1) throw new TelegramError('Flood', 429, 7200);
+      return call(method, params);
+    };
+    f.state.enqueue('commentary/1', 102, 'Other project');
+    await f.files.flushOne(f.telegram, async () => { await f.drain(); return true; }, new AbortController().signal);
+    assert.equal(f.files.status(request.id).status, 'pending');
+    assert.equal(f.calls.length, 0);
+    now += 600_001;
+    await f.flush();
+    assert.equal(f.files.status(request.id).status, 'rejected');
+    assert.deepEqual(readdirSync(join(f.home, 'outgoing')), []);
+    now += 6599998;
+    await f.drain(); assert.equal(attempts, 1);
+    now++;
+    await f.drain(); assert.equal(attempts, 2);
+  } finally { f.close(); }
+});
+
+test('a late file 429 cannot shorten a longer message pause', async t => {
+  const f = await setup();
+  try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
+    f.files.enqueue({ path: f.path, session: 'thread-a' });
+    const call = f.messages.call.bind(f.messages);
+    let attempts = 0;
+    f.messages.call = async (method, params) => {
+      if (method === 'sendMessage' && ++attempts === 1) throw new TelegramError('Flood', 429, 180);
+      return call(method, params);
+    };
+    await f.flush({ ...f.telegram, upload: async () => {
+      f.state.enqueue('commentary/a', 101, 'Message'); await f.drain();
+      throw new TelegramError('Shorter', 429, 3);
+    } });
+    now += 179_999;
+    assert.equal(await f.flush(), false);
+    assert.equal(f.calls.length, 0);
+    now++;
+    assert.ok(await f.flush());
     assert.equal(f.calls.length, 1);
   } finally { f.close(); }
 });
@@ -487,7 +562,7 @@ test('migration preserves an enabled legacy queue only until expiry or the first
     } finally { db.close(); }
     const migrated = new Files(f.home);
     try {
-      migrated.startWorker(42);
+      migrated.startWorker(42, f.state.deliveryLimit);
       Files.setEnabled(f.home, true);
       assert.equal(migrated.status(expired.id).status, 'rejected');
       assert.equal(migrated.status(delayed.id).status, 'pending');

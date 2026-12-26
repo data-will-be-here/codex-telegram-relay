@@ -279,7 +279,9 @@ If Telegram rejects the request, the saved name is retained. If the result is un
 
 ## Experimental activity widgets (v0.1.20)
 
-Send `/view` in any topic or directly in the bot chat and choose `Classic` or `Widgets · experimental`, or use `/view widgets` directly. Widgets is the default for fresh v0.1.21 installations. Upgrades preserve the saved mode; older installations without an explicit view remain Classic. One relay-wide preference applies to all current and future sessions and survives restarts. It applies to following turns; running turns keep their original view. `/view classic` restores the classic view for all topics. On first upgrade from per-session preferences, Widgets is retained if any saved session had it enabled; later global choices take precedence. `/status` shows the shared view. No local opt-in, separate web server or Telegram Mini App setup is needed.
+New installations use **Classic** by default. Experimental cards require widget support in Telegram. When available, select them with `/view widgets` in any topic or in the bot chat. Use `/view classic` to return to text, `/view` to open the menu or `/status` to check the current view. The setting applies to all current and future sessions and survives restarts. Running turns keep their original view.
+
+Upgrades keep the saved view, including Widgets. If an older installation has only per-session preferences, the relay selects Widgets if any session used it. Otherwise it starts in Classic. No extra local configuration, web server or Telegram Mini App is needed.
 
 A turn lasting more than about a second can produce one activity card. It updates in place with the project/task, status, elapsed time, structured-plan counters, a brief assistant progress summary and up to three recent actions. Safe details distinguish file basenames, known command runners and tool names; raw command arguments, tool payload/output and reasoning are excluded. Failed commands do not automatically label the whole turn failed. No iteration budget, ETA or overall percentage is invented. Native task/plan text keeps its language; service labels are English.
 
@@ -426,6 +428,12 @@ An explicit `--codex-bin PATH` selects fixed mode. A failed fixed choice does no
 **Local diagnostics on dev (unreleased).** After setup says “Pairing saved locally”, the bot is paired even if Telegram did not confirm the welcome message. Check the chat, run `npm start -- doctor`, then use `npm start`. No second setup is needed.
 
 Doctor checks the Codex connection and Telegram independently. It reports private-topic support, webhook status, pending work, uncertain outcomes and operations still marked in progress. Before repeating an operation with no confirmed outcome, check Telegram and Codex. A saved topic in `/sessions` can be disconnected or paused. The status beside it explains the local reason when known.
+
+The development build of `doctor` reports incoming operations that never reached dispatch, definite rejections and uncertain outcomes separately. If a write was attempted without confirmation, check Codex before repeating the instruction. A confirmed instruction can still be running. When `/model` or `/permissions` succeeds in the current session, the relay reports any separate failure to save the choice for `/new`.
+
+If Telegram returns HTTP 429 for a queued message or upload, both queues pause for that chat until the [requested retry time](https://core.telegram.org/bots/api#responseparameters). The deadline survives a normal restart. Polling continues. Urgent notices and prompts get priority when delivery resumes. Pending exports keep their original ten-minute expiry. During a topic creation cooldown, `/repair` shows the remaining time. You can still use `/bind` in an existing topic.
+
+`doctor` also shows any active delivery pause, SQLite and WAL file sizes, queue sizes and the age of the oldest pending entries when known. These are aggregate measurements. The check never prunes records or retries messages.
 
 For a report to share, run `node --no-warnings dist/src/cli.js doctor --redact` from the built checkout. It omits paths, session rows and the bot username. Counts and software versions remain visible. Review the report before sharing. Neither a successful bot check nor an empty queue confirms delivery to a particular topic.
 

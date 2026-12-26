@@ -127,6 +127,27 @@ test('an uncertain native settings write is never retried by a second click or a
   } finally { f.close(); }
 });
 
+test('a failed /new default save keeps the confirmed model change and the previous default', async () => {
+  const f = await fixture();
+  try {
+    f.codex.sessions[0]!.status = 'active'; f.codex.modelCatalog = [model()];
+    const previous = { model: { model: 'previous', serviceTier: 'default' } };
+    f.state.rememberSelection(42, previous);
+    const choice = string((await select(f)).find(button => button.text === 'Extra High · Fast')!.callback_data);
+    f.state.rememberSelection = () => { throw new Error('PRIVATE_LOCAL_ERROR'); };
+    await f.bridge.update(click(3, choice)); await f.bridge.update(click(4, choice));
+    const result = string(f.telegram.calls.filter(c => c.method === 'editMessageText').at(-1)!.params.text);
+    assert.match(result, /Selected: dynamic-model · Extra High · Fast/u);
+    assert.match(result, /applied.*this session/iu);
+    assert.match(result, /could not save.*\/new/iu);
+    assert.match(result, /The current response will finish with its previous settings/u);
+    assert.doesNotMatch(result, /could not be confirmed|rejected|PRIVATE_/iu);
+    assert.equal(f.state.uncertainCount(), 0);
+    assert.deepEqual(f.state.sessionDefaults(42), previous);
+    assert.deepEqual(f.codex.writes, [{ method: 'settings', params: { threadId: 'thread-a', model: 'dynamic-model', effort: 'xhigh', serviceTier: 'priority' } }]);
+  } finally { f.close(); }
+});
+
 test('changing an active session configures following requests without steering or interrupting its current turn', async () => {
   const f = await fixture();
   try {

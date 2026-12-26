@@ -116,6 +116,7 @@ export class PermissionPicker {
     }
     if (menu.busy) { await this.ack(callback, 'Your selection is already being processed.'); return 'done'; }
     menu.busy = true; let writing = false;
+    let applied: { mode: string; saved: boolean } | undefined;
     try {
       await this.ack(callback);
       if (action.kind === 'close') { await this.complete(menu, 'Permission selection cancelled.'); return 'done'; }
@@ -169,7 +170,10 @@ export class PermissionPicker {
         // Consume before writing. An uncertain native write must never be replayed by another click.
         this.retire(menu); writing = true;
         await this.codex.updatePermissions!(menu.binding.threadId, choice.patch, menu.signature);
+        // Codex has confirmed the change. Saving a default and refreshing the menu are separate outcomes.
+        applied = { mode: choice.text, saved: false };
         this.state.rememberSelection(this.ownerId, { permissions: choice.patch });
+        applied.saved = true;
         if (menu.agents.length && this.inspect && this.replace) {
           menu.snapshot = await this.catalog(menu.binding); menu.signature = permissionSignature(menu.snapshot.settings);
           menu.agents = await this.inspect(menu.binding); delete menu.confirmation; delete menu.restart;
@@ -184,6 +188,14 @@ export class PermissionPicker {
       else if (action.kind === 'page') menu.page = action.page;
       const screen = this.screen(menu); await this.edit(menu, screen.text, screen.markup); return 'done';
     } catch (error) {
+      if (applied) {
+        const detail = applied.saved
+          ? 'Saved as the default for /new. Could not refresh the menu. Reopen /permissions.'
+          : 'Could not save this selection as the default for /new. Check the mode when starting a new session.';
+        try { await this.complete(menu, `${applied.mode} was applied to this session.\n${detail}`); }
+        catch { console.error('Codex applied the permission change, but the relay could not report the result.'); }
+        return 'done';
+      }
       const uncertain = writing && (!(error instanceof RpcError) || error.uncertain);
       await this.complete(menu, uncertain ? 'The permission change could not be confirmed. Check permissions in Codex before choosing again. It will not be retried automatically.' :
         writing ? 'Codex rejected the permission change. Open /permissions to check the available modes.' :

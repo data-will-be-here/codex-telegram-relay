@@ -44,14 +44,39 @@ async function checkTelegram(home: string, redact: boolean): Promise<boolean> {
   return ok;
 }
 
-function checkQueues(home: string): DoctorState | undefined | null {
+function pendingAge(at: number | null): string {
+  if (at === null) return 'unavailable';
+  const minutes = Math.floor((Date.now() - at) / 60_000);
+  if (minutes >= 1440) return `${Math.floor(minutes / 1440)}d`;
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h`;
+  return minutes ? `${minutes}m` : '<1m';
+}
+
+function reportStorage({ storage, pending }: DoctorState): void {
+  const { databaseBytes, walBytes, outbox, files, cachedReplies, sessionRecords, closedMenus } = storage;
+  console.log(`SQLite: ${databaseBytes} bytes, WAL: ${walBytes} bytes`);
+  for (const [label, queue] of [['Outbox', outbox], ['File jobs', files]] as const) {
+    if (queue) console.log(`${label}: ${queue.rows} rows` + (queue.pending ? `, oldest pending ${pendingAge(queue.oldestPendingAt)}` : ''));
+  }
+  if (pending > outbox.pending) console.log(`Pending finals without timestamps: ${pending - outbox.pending}`);
+  if (cachedReplies) console.log(`Cached replies: ${cachedReplies.count}` + (cachedReplies.textBytes === null ? '' : ` (${cachedReplies.textBytes} text bytes)`));
+  const records = [];
+  if (sessionRecords !== null) records.push(`Session creation records: ${sessionRecords}`);
+  if (closedMenus !== null) records.push(`closed rename menus: ${closedMenus}`);
+  if (records.length) console.log(records.join(', '));
+}
+
+function checkQueues(home: string, redact: boolean, ownerId?: number): DoctorState | undefined | null {
   try {
-    const state = readDoctorState(home);
+    const state = readDoctorState(home, { redact, ownerId });
     if (!state) console.log('Queues: no local database yet.');
     else {
+      reportStorage(state);
+      console.log(`Incoming: ${state.incoming.notSent} not_sent, ${state.incoming.rejected} rejected, ${state.incoming.uncertain} uncertain`);
       console.log(`Messages: ${state.pending} pending, ${state.uncertain} uncertain`);
       console.log(`Files: ${state.pendingFiles} pending, ${state.uncertainFiles} uncertain`);
       console.log(`In progress or interrupted: ${state.inProgress}`);
+      if (state.pauseSeconds) console.log(`Delivery paused: ${state.pauseSeconds} seconds remaining`);
       if (state.inProgress || state.uncertain || state.uncertainFiles) console.log('Check Telegram and Codex before retrying an operation without a confirmed outcome.');
     }
     return state;
@@ -102,14 +127,15 @@ async function checkCodex(configured: Config | undefined, args: string[], state:
 export async function doctor(args: string[]): Promise<void> {
   const home = dataDirectory();
   console.log(`Relay: ${relayVersion}`);
-  const state = checkQueues(home);
   let configured: Config | undefined;
   try { if (configExists(home)) configured = readConfig(home); }
   catch {
+    checkQueues(home, true);
     console.error('Configuration: FAILED — cannot read valid local settings. Codex and Telegram checks skipped.');
     process.exitCode = 1;
     return;
   }
+  const state = checkQueues(home, args.includes('--redact'), configured?.ownerId);
   if (configured) {
     console.log(`Configuration: OK (owner configured, project roots: ${configured.roots.length})`);
     console.log(`Session discovery: ${configured.sessionScope === 'all' ? 'automatic (all projects)' : 'selected projects'}`);

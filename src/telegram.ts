@@ -117,6 +117,8 @@ export class Outbox {
   private answerWrites = new Map<number, () => void>();
   private nextAnswerWriteAt = 0;
   private persistAnswer(id: number, write: () => void): void {
+    const previous = this.answerWrites.get(id);
+    if (previous) { this.answerWrites.set(id, () => { previous(); write(); }); return; }
     try { write(); }
     catch { this.answerWrites.set(id, write); this.nextAnswerWriteAt = Date.now() + 1000; }
   }
@@ -144,8 +146,9 @@ export class Outbox {
   private check(delivery: Delivery, pauseText?: () => void): void {
     const access = delivery.key.startsWith('prompt/approval/') && !this.state.approvalDeliveryActive(delivery.key)
       ? 'denied' : this.access(delivery);
-    if (access === 'allowed') return;
-    if (access === 'unavailable') this.persistAnswer(delivery.id, pauseText ?? (() => this.state.retryDelivery(delivery.id, 0)));
+    const retryAt = this.state.deliveryLimit.retryAt(this.config.ownerId);
+    if (access === 'allowed' && retryAt <= Date.now()) return;
+    if (access !== 'denied') this.persistAnswer(delivery.id, pauseText ?? (() => this.state.retryDelivery(delivery.id, retryAt)));
     else this.state.cancelDelivery(delivery.id);
     throw new DeliveryCancelled();
   }
@@ -163,7 +166,7 @@ export class Outbox {
       return { status: 'pinned', retryAt: 0 };
     } catch (error) {
       if (error instanceof TelegramError && (error.notSent || error.status === 429))
-        return { status: 'pending', retryAt: Date.now() + (error.notSent ? 3 : Math.max(1, error.retryAfter ?? 3)) * 1000 };
+        return { status: 'pending', retryAt: error.status === 429 ? this.state.deliveryLimit.defer(this.config.ownerId, error.retryAfter ?? 3) : Date.now() + 3000 };
       console.error(`Relay message pin unavailable (${error instanceof TelegramError ? error.status : 0}); delivery is unaffected.`);
       return { status: error instanceof TelegramError && error.status >= 400 && error.status < 500 ? 'failed' : 'uncertain', retryAt: 0 };
     }
@@ -285,7 +288,10 @@ export class Outbox {
       if (access === 'unavailable') paused.push(context);
       if (access === 'denied') { this.state.cancelContext(context); cancelled = true; }
     }
+    const retryAt = this.state.deliveryLimit.retryAt(this.config.ownerId);
+    if (retryAt > Date.now()) return cancelled;
     const delivery = this.state.next(paused);
+    if (retryAt && (!delivery || !/^(?:attention|prompt)\//u.test(delivery.key))) this.state.deliveryLimit.resumeUploads(this.config.ownerId);
     if (!delivery) return cancelled;
     const binding = delivery.topicId === null ? undefined : this.state.topic(delivery.topicId);
     this.state.sending(delivery.id);
@@ -324,6 +330,12 @@ export class Outbox {
       }
       const limit = 3500 - projectHeader(project, delivery.sessionName, delivery.projectLabel).length - 2;
       const chunks: (FormattedText & { plain?: boolean })[] = formatMessages(delivery.text, response || approval, limit);
+      const textPlan = () => chunks.map((part): RichDeliveryPart => {
+        const formatted = withProjectHeader(part, project, delivery.sessionName, delivery.projectLabel);
+        return part.plain ? { method: 'sendMessage', params: { text: formatted.text } }
+          : { method: 'sendMessage', params: { ...formatted }, fallbackText: part };
+      });
+      if (chunks.length > 1) this.state.saveRichPlan(delivery.id, textPlan());
       let messageId: number | null = null;
       for (let index = 0; index < chunks.length; index++) {
         const chunk = chunks[index]!;
@@ -332,34 +344,25 @@ export class Outbox {
         if (!chunk.plain && entities.length) params.entities = entities;
         if (delivery.topicId !== null) params.message_thread_id = delivery.topicId;
         if (index === chunks.length - 1 && delivery.markup) params.reply_markup = delivery.markup;
-        let retries = 0;
+        const pause = (until = 0) => this.state.pauseTextDelivery(delivery.id, textPlan(), index, messageId, until);
         try {
-          while (true) {
-            this.check(delivery, index === 0 ? undefined : () => {
-              const parts = chunks.map((part): RichDeliveryPart => {
-                const formatted = withProjectHeader(part, project, delivery.sessionName, delivery.projectLabel);
-                return part.plain ? { method: 'sendMessage', params: { text: formatted.text } }
-                  : { method: 'sendMessage', params: { ...formatted }, fallbackText: part };
-              });
-              this.state.pauseTextDelivery(delivery.id, parts, index, messageId);
-            });
-            try {
-              messageId = integer(object(await this.telegram.call('sendMessage', params)).message_id) ?? null;
-              if ((chunks.length > 1 || delivery.key.startsWith('attention/final-widget-fallback/')) && (!messageId || messageId < 1)) throw new TelegramError('Result text receipt was not confirmed.', 0);
-              break;
-            }
-            catch (error) {
-              if (!(error instanceof TelegramError) || error.status !== 429 || ++retries > 3) throw error;
-              await delay(Math.min(error.retryAfter ?? 2, 60) * 1000);
-            }
-          }
+          this.check(delivery, index === 0 ? undefined : pause);
+          messageId = integer(object(await this.telegram.call('sendMessage', params)).message_id) ?? null;
+          if ((chunks.length > 1 || delivery.key.startsWith('attention/final-widget-fallback/')) && (!messageId || messageId < 1)) throw new TelegramError('Result text receipt was not confirmed.', 0);
         } catch (error) {
+          if (error instanceof TelegramError && error.status === 429) {
+            const until = this.state.deliveryLimit.defer(this.config.ownerId, error.retryAfter ?? 2);
+            this.persistAnswer(delivery.id, () => pause(until));
+            return true;
+          }
           // A definite 400 entity rejection sent no message. Retry only that chunk without markup.
           if (!(error instanceof TelegramError) || error.status !== 400 || chunk.plain ||
               !/can't parse entities|entity.*(?:URL|offset|length|invalid)|wrong HTTP URL/iu.test(error.message)) throw error;
           chunks.splice(index, 1, ...formatMessages(withoutFormatting(chunk), false, limit).map(part => ({ ...part, plain: true })));
+          if (chunks.length > 1) this.state.saveRichPlan(delivery.id, textPlan());
           index--; continue;
         }
+        if (chunks.length > 1) this.state.acceptRichPart(delivery.id, index, messageId);
         if (index === 0 && messageId !== null) {
           const first = messageId;
           this.persistAnswer(delivery.id, () => this.state.rememberFinalPin(delivery.id, first, this.finalPin(delivery)));
@@ -424,8 +427,8 @@ export class Outbox {
           const missing = error instanceof TelegramError && error.status === 400 && /message to delete not found|MESSAGE_ID_INVALID/iu.test(error.message);
           if (!missing) {
             if (!(error instanceof TelegramError) || error.status === 0 || error.status === 429 || error.status >= 500) {
-              const delay = error instanceof TelegramError && error.status === 429 ? Math.max(1, error.retryAfter ?? 3) : 3;
-              this.persistAnswer(delivery.id, () => this.state.retryDelivery(delivery.id, Date.now() + delay * 1000));
+              const retryAt = error instanceof TelegramError && error.status === 429 ? this.state.deliveryLimit.defer(this.config.ownerId, error.retryAfter ?? 3) : Date.now() + 3000;
+              this.persistAnswer(delivery.id, () => this.state.retryDelivery(delivery.id, retryAt));
             } else {
               this.state.cancelDelivery(delivery.id);
               console.error(`Pin service message cleanup unavailable (${error.status}); the activity card remains pinned.`);
@@ -440,32 +443,18 @@ export class Outbox {
       if (delivery.topicId !== null) params.message_thread_id = delivery.topicId;
       if ((!approval || parts.length === 1 && part.method === 'sendMessage') && index === parts.length - 1 && delivery.markup) params.reply_markup = delivery.markup;
       try {
-        let retries = 0;
-        while (true) {
-          this.check(delivery);
-          try {
-            const sent = part.method === 'sendDocument' ? await this.uploadResultDocument(part, params) : await this.telegram.call(part.method, params);
-            messageId = integer(object(sent).message_id) ?? null;
-            if ((parts.length > 1 || result || approval || screen || delivery.key.startsWith('attention/final-widget-fallback/')) && (!messageId || messageId < 1)) throw new TelegramError('Review/result part receipt was not confirmed.', 0);
-            break;
-          }
-          catch (error) {
-            if ((result || screen) && !approval && error instanceof TelegramError && (error.notSent || error.status === 429)) {
-              const retryAt = Date.now() + (error.notSent ? 3 : Math.max(1, error.retryAfter ?? 3)) * 1000;
-              this.persistAnswer(delivery.id, () => this.state.retryDelivery(delivery.id, retryAt));
-              return { messageId, complete: false };
-            }
-            if (approval && error instanceof TelegramError && (error.notSent || error.status === 429)) {
-              const seconds = error.notSent ? 3 : Math.max(1, error.retryAfter ?? 2);
-              if (!this.state.pauseApprovalPart(delivery.id, index, Date.now() + seconds * 1000)) throw new DeliveryCancelled();
-              return { messageId, complete: false };
-            }
-            if (!(error instanceof TelegramError) || error.status !== 429 || ++retries > 3) throw error;
-            await delay(Math.min(error.retryAfter ?? 2, 60) * 1000);
-          }
-        }
+        this.check(delivery);
+        const sent = part.method === 'sendDocument' ? await this.uploadResultDocument(part, params) : await this.telegram.call(part.method, params);
+        messageId = integer(object(sent).message_id) ?? null;
+        if ((parts.length > 1 || result || approval || screen || delivery.key.startsWith('attention/final-widget-fallback/')) && (!messageId || messageId < 1)) throw new TelegramError('Review/result part receipt was not confirmed.', 0);
       } catch (error) {
         if (error instanceof DeliveryCancelled) throw error;
+        if (error instanceof TelegramError && (error.status === 429 || (result || screen || approval) && error.notSent)) {
+          const retryAt = error.status === 429 ? this.state.deliveryLimit.defer(this.config.ownerId, error.retryAfter ?? 3) : Date.now() + 3000;
+          if (approval) this.persistAnswer(delivery.id, () => this.state.pauseApprovalPart(delivery.id, index, retryAt));
+          else this.persistAnswer(delivery.id, () => this.state.retryDelivery(delivery.id, retryAt));
+          return { messageId, complete: false };
+        }
         if (screen && part.method === 'sendWidget') {
           const rejected = error instanceof TelegramError && [400, 404].includes(error.status) && !isMissingTopic(error);
           if (!rejected) throw error;
