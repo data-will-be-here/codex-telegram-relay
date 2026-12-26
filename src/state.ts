@@ -9,6 +9,7 @@ import { type FormattedText } from './format.js';
 import { type ScreenSpec } from './screen-types.js';
 import { type UpdateCache } from './updates.js';
 import { DeliveryLimit } from './delivery-limit.js';
+import { type StreamClick } from './stream-recovery.js';
 
 const MAX_ACTIVE_DELIVERIES = 1000;
 const MAX_PAUSED_DELIVERIES = 50;
@@ -140,6 +141,8 @@ export class State {
         CREATE TABLE IF NOT EXISTS question_progress(key TEXT PRIMARY KEY,signature TEXT NOT NULL,answers TEXT NOT NULL,at INTEGER NOT NULL);
         DELETE FROM settings WHERE key='topicTitleMode';
         CREATE TABLE IF NOT EXISTS replies(threadId TEXT PRIMARY KEY, inputId INTEGER NOT NULL, turnId TEXT);
+        CREATE TABLE IF NOT EXISTS stream_continuations(threadId TEXT PRIMARY KEY, turnId TEXT NOT NULL, topicId INTEGER NOT NULL,
+          cwd TEXT NOT NULL, ownerId INTEGER NOT NULL, token TEXT NOT NULL UNIQUE, deliveryKey TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS turn_tasks(threadId TEXT NOT NULL, turnId TEXT NOT NULL, label TEXT, at INTEGER NOT NULL, PRIMARY KEY(threadId,turnId));
         CREATE TABLE IF NOT EXISTS file_proposals(
           threadId TEXT NOT NULL, turnId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL,
@@ -490,6 +493,7 @@ export class State {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const previous = this.binding(threadId);
+      if (previous && (previous.topicId !== topicId || previous.cwd !== cwd)) this.revokeContinuation(threadId);
       this.db.prepare('INSERT INTO bindings(threadId,topicId,cwd,title) VALUES(?,?,?,?) ON CONFLICT(threadId) DO UPDATE SET topicId=excluded.topicId,cwd=excluded.cwd,title=excluded.title,titlePending=0').run(threadId, topicId, cwd, title);
       if (previous && previous.cwd !== cwd) this.retireFinals(threadId, previous.cwd);
       if (previous && previous.topicId !== topicId) {
@@ -536,7 +540,7 @@ export class State {
       .all(binding.threadId, binding.topicId, binding.cwd).map(row => string(row.turnId));
   }
   commitFinal(binding: Binding, turnId: string, text: string, previous: string | null | undefined,
-    widget?: { token: string; parts: RichDeliveryPart[] }): void {
+    widget?: { token: string; parts: RichDeliveryPart[] }, continueOwner?: number): void {
     const key = `final/${binding.threadId}/${turnId}`;
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -544,6 +548,13 @@ export class State {
         if (!widget || !this.enqueueWidgetAnswer(key, binding, text, widget.token, widget.parts))
           this.enqueue(key, binding.topicId, text, null, binding.cwd, binding.threadId, displayName(binding));
         if (previous !== undefined) this.baselineIfCurrent(binding.threadId, turnId, previous);
+        if (this.binding(binding.threadId)?.lastTurn === turnId) {
+          this.revokeContinuation(binding.threadId);
+          if (continueOwner !== undefined && !this.turnStop(binding.threadId, turnId)) {
+            this.db.prepare('INSERT INTO stream_continuations(threadId,turnId,topicId,cwd,ownerId,token,deliveryKey) VALUES(?,?,?,?,?,?,?)')
+              .run(binding.threadId, turnId, binding.topicId, binding.cwd, continueOwner, randomUUID(), key);
+          }
+        }
       }
       this.db.prepare('DELETE FROM pending_finals WHERE threadId=? AND turnId=?').run(binding.threadId, turnId);
       this.db.exec('COMMIT');
@@ -627,6 +638,8 @@ export class State {
         `The result card could not be confirmed. Full reply:\n\n${string(row.text)}`, null, typeof row.projectCwd === 'string' ? row.projectCwd : undefined,
         typeof row.sourceThreadId === 'string' ? row.sourceThreadId : undefined);
       this.db.prepare('UPDATE widget_answers SET fallbackQueued=1 WHERE deliveryKey=?').run(row.key as string);
+      this.db.prepare('UPDATE stream_continuations SET deliveryKey=? WHERE deliveryKey=?')
+        .run(`attention/final-widget-fallback/${string(row.key)}`, string(row.key));
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
@@ -750,6 +763,37 @@ export class State {
   }
   awaitReply(threadId: string, inputId: number, turnId: string | null): void {
     this.db.prepare('INSERT INTO replies VALUES(?,?,?) ON CONFLICT(threadId) DO UPDATE SET inputId=excluded.inputId,turnId=excluded.turnId').run(threadId, inputId, turnId);
+  }
+  revokeContinuation(threadId: string): void {
+    this.db.prepare('DELETE FROM stream_continuations WHERE threadId=?').run(threadId);
+  }
+  continuation(click: StreamClick): { reader: string | null } | undefined {
+    const { binding, token, ownerId, messageId } = click;
+    if (messageId < 1 || !binding.lastTurn) return;
+    return this.db.prepare(`SELECT w.token AS reader FROM stream_continuations c
+      JOIN bindings b ON b.threadId=c.threadId AND b.topicId=c.topicId AND b.cwd=c.cwd AND b.lastTurn=c.turnId
+      JOIN outbox o ON o.key=c.deliveryKey AND o.sourceThreadId=c.threadId AND o.topicId=c.topicId AND o.projectCwd=c.cwd
+      LEFT JOIN widget_answers w ON w.deliveryKey=c.deliveryKey
+      WHERE c.token=? AND c.ownerId=? AND c.threadId=? AND c.turnId=? AND c.topicId=? AND c.cwd=?
+        AND o.status='sent' AND o.messageId=? AND NOT EXISTS (SELECT 1 FROM replies WHERE threadId=c.threadId)
+        AND NOT EXISTS (SELECT 1 FROM turn_stops WHERE threadId=c.threadId AND turnId=c.turnId)
+        AND NOT EXISTS (SELECT 1 FROM agent_restarts WHERE threadId=c.threadId AND status IN ('queued','waiting','dispatching','uncertain'))`)
+      .get(token, ownerId, binding.threadId, binding.lastTurn, binding.topicId, binding.cwd, messageId) as { reader: string | null } | undefined;
+  }
+  reserveReply(threadId: string, inputId: number, turnId: string | null, tracked: boolean, click?: StreamClick): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (click && (!tracked || turnId !== null || threadId !== click.binding.threadId || !this.continuation(click))) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      // An ordinary new instruction also supersedes the button, but only once it can be dispatched.
+      if (tracked) this.beginInputWrite(inputId);
+      if (turnId === null) this.revokeContinuation(threadId);
+      this.awaitReply(threadId, inputId, turnId);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   reply(threadId: string): { inputId: number; turnId: string | null } | undefined {
     return this.db.prepare('SELECT inputId,turnId FROM replies WHERE threadId=?').get(threadId) as { inputId: number; turnId: string | null } | undefined;
@@ -982,9 +1026,13 @@ export class State {
       ORDER BY CASE WHEN key LIKE 'attention/%' OR key LIKE 'prompt/%' THEN 0 WHEN key LIKE 'notice/final-pin/%' THEN 2 ELSE 1 END,id LIMIT 1`)
       .get(...(paused.length ? [excluded] : []), Date.now());
     if (!row) return undefined;
+    const continuation = /^(?:attention\/final-widget-fallback\/)?final\//u.test(string(row.key)) ?
+      this.db.prepare(`SELECT c.token FROM stream_continuations c JOIN bindings b ON b.threadId=c.threadId AND b.lastTurn=c.turnId
+        WHERE c.deliveryKey=? AND c.topicId=b.topicId AND c.cwd=b.cwd`).get(string(row.key)) : undefined;
     return {
       ...deliveryContext(row), id: Number(row.id), key: string(row.key), text: string(row.text),
-      markup: row.markup === null ? null : object(JSON.parse(string(row.markup))),
+      markup: continuation ? { inline_keyboard: [[{ text: 'Continue', callback_data: `continue:${string(continuation.token)}` }]] } :
+        row.markup === null ? null : object(JSON.parse(string(row.markup))),
       sessionName: typeof row.sessionName === 'string' ? row.sessionName : null,
       projectLabel: this.workspaceLabel(typeof row.projectCwd === 'string' ? row.projectCwd : null),
       richPlan: typeof row.richPlan === 'string' ? JSON.parse(row.richPlan) as RichDeliveryPart[] : null,
@@ -1098,6 +1146,8 @@ export class State {
         AND NOT (status='sent' AND key IN (
           SELECT 'topic-problem/' || attempt FROM topic_operations WHERE status IN ('failed','uncertain')
         ))`).run(cutoff);
+    this.db.prepare(`DELETE FROM stream_continuations WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE key=stream_continuations.deliveryKey)
+      OR NOT EXISTS (SELECT 1 FROM bindings WHERE threadId=stream_continuations.threadId AND lastTurn=stream_continuations.turnId)`).run();
     this.db.prepare(`DELETE FROM approval_cards WHERE at<? AND
       (requestIdentity IN (SELECT identity FROM approval_requests WHERE status='resolved') OR requestIdentity LIKE 'mcp/%' AND ownerToken='')
       AND deliveryKey NOT IN (SELECT key FROM outbox WHERE status='uncertain')`).run(cutoff);

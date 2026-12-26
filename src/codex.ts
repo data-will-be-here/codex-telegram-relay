@@ -34,7 +34,7 @@ export class FirstMessageRequiredError extends RpcError {
 export class CodexClient extends EventEmitter implements Codex {
   private sequence = 0;
   private pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
-  private requests = new Set<string | number>();
+  private requests = new Map<string | number, string>();
   private socket?: WebSocket;
   private child?: ChildProcessWithoutNullStreams;
   private closed = false;
@@ -124,7 +124,7 @@ export class CodexClient extends EventEmitter implements Codex {
     if (typeof message.method === 'string') {
       const params = object(message.params);
       if (typeof message.id === 'string' || typeof message.id === 'number') {
-        this.requests.add(message.id);
+        this.requests.set(message.id, string(params.threadId));
         this.emit('request', { id: message.id, method: message.method, params } satisfies RpcRequest);
       } else {
         if (message.method === 'serverRequest/resolved') {
@@ -425,6 +425,10 @@ export class CodexClient extends EventEmitter implements Codex {
     return this.call('turn/steer', { threadId, expectedTurnId: turnId, input: typeof text === 'string' ? [{ type: 'text', text }] : text });
   }
   hasRequest(id: string | number): boolean { return this.requests.has(id); }
+  hasThreadRequest(threadId: string): boolean {
+    for (const id of this.requests.values()) if (id === threadId) return true;
+    return false;
+  }
   async respond(id: string | number, result: Json): Promise<void> {
     if (!this.requests.has(id) || this.socket?.readyState !== WebSocket.OPEN) throw new Error('This native request is no longer pending.');
     this.requests.delete(id);

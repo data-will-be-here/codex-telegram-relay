@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { integer, object, string, type Json, type Telegram } from './types.js';
+import { array, integer, object, string, type Json, type Telegram } from './types.js';
 import { type State, type Delivery, type DeliveryContext, type RichDeliveryPart } from './state.js';
 import { sessionDirectoryAccess, type Config, type DirectoryAccess } from './config.js';
 import { formatMessages, splitFormatted, withoutFormatting, projectHeader, withProjectHeader, type FormattedText } from './format.js';
@@ -348,7 +348,8 @@ export class Outbox {
         try {
           this.check(delivery, index === 0 ? undefined : pause);
           messageId = integer(object(await this.telegram.call('sendMessage', params)).message_id) ?? null;
-          if ((chunks.length > 1 || delivery.key.startsWith('attention/final-widget-fallback/')) && (!messageId || messageId < 1)) throw new TelegramError('Result text receipt was not confirmed.', 0);
+          if ((chunks.length > 1 || delivery.key.startsWith('attention/final-widget-fallback/') ||
+              delivery.key.startsWith('final/') && delivery.markup) && (!messageId || messageId < 1)) throw new TelegramError('Result text receipt was not confirmed.', 0);
         } catch (error) {
           if (error instanceof TelegramError && error.status === 429) {
             const until = this.state.deliveryLimit.defer(this.config.ownerId, error.retryAfter ?? 2);
@@ -441,12 +442,17 @@ export class Outbox {
       }
       const params = { ...part.params, chat_id: this.config.ownerId } as Json;
       if (delivery.topicId !== null) params.message_thread_id = delivery.topicId;
-      if ((!approval || parts.length === 1 && part.method === 'sendMessage') && index === parts.length - 1 && delivery.markup) params.reply_markup = delivery.markup;
+      if ((!approval || parts.length === 1 && part.method === 'sendMessage') && index === parts.length - 1 && delivery.markup) {
+        // Keep a widget's existing Text version reader alongside a one-use continuation.
+        params.reply_markup = delivery.key.startsWith('final/') && params.reply_markup ?
+          { inline_keyboard: [...array(object(params.reply_markup).inline_keyboard), ...array(delivery.markup.inline_keyboard)] } : delivery.markup;
+      }
       try {
         this.check(delivery);
         const sent = part.method === 'sendDocument' ? await this.uploadResultDocument(part, params) : await this.telegram.call(part.method, params);
         messageId = integer(object(sent).message_id) ?? null;
-        if ((parts.length > 1 || result || approval || screen || delivery.key.startsWith('attention/final-widget-fallback/')) && (!messageId || messageId < 1)) throw new TelegramError('Review/result part receipt was not confirmed.', 0);
+        if ((parts.length > 1 || result || approval || screen || delivery.key.startsWith('attention/final-widget-fallback/') ||
+            delivery.key.startsWith('final/') && delivery.markup) && (!messageId || messageId < 1)) throw new TelegramError('Review/result part receipt was not confirmed.', 0);
       } catch (error) {
         if (error instanceof DeliveryCancelled) throw error;
         if (error instanceof TelegramError && (error.status === 429 || (result || screen || approval) && error.notSent)) {

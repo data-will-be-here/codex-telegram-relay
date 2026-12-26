@@ -24,6 +24,7 @@ import { formatLimits } from './limits.js';
 import { limitMeters } from './limits.js';
 import { Screens } from './screens.js';
 import { taskTitle } from './tasks.js';
+import { CONTINUE_HINT, CONTINUE_INSTRUCTION, streamFailure, type StreamClick } from './stream-recovery.js';
 import { MCP_APPROVAL_TITLE, MCP_ELICITATION, mcpReview, needsRailwayReview, type McpReview } from './mcp-approval.js';
 import { array, integer, object, string, displayName, type AgentOrigin, type Binding, type Codex, type Json, type RpcRequest, type Telegram, type UserInput } from './types.js';
 
@@ -750,7 +751,8 @@ export class Bridge {
       }
       if (item.type === 'agentMessage' && ['commentary', 'partial_answer'].includes(string(item.phase)) && string(item.text).trim()) {
         const reply = this.state.reply(threadId);
-        const matchingReply = reply && (!reply.turnId || reply.turnId === params.turnId);
+        const matchingReply = reply && (reply.turnId ? reply.turnId === params.turnId :
+          !this.state.deliveryExists(`final/${threadId}/${string(params.turnId)}`));
         const all = this.state.messageMode() === 'all';
         if ((all || matchingReply) && !this.widgets.usesCard(threadId, string(params.turnId)) && await this.stillAllowed(binding)) {
           const itemId = string(item.id) || createHash('sha256').update(string(item.text)).digest('hex');
@@ -823,7 +825,10 @@ export class Bridge {
     const error = string(object(turn.error).message);
     const key = `final/${binding.threadId}/${turnId}`; const exists = this.state.deliveryExists(key);
     const hasAsyncAnswer = !exists && this.enqueueAsyncAnswers(binding, turnId, items);
-    const detail = text || error || (hasAsyncAnswer && status === 'completed' ? '' : 'See the terminal for details.');
+    const failure = streamFailure(turn);
+    const offer = failure && !this.state.turnStop(binding.threadId, turnId) && recovery?.advance !== false;
+    const detail = failure ? [failure, offer && CONTINUE_HINT, text].filter(Boolean).join('\n\n') :
+      text || error || (hasAsyncAnswer && status === 'completed' ? '' : 'See the terminal for details.');
     const body = detail ? `${header}\n\n${detail}` : header;
     let widget: { token: string; parts: ReturnType<typeof resultParts> } | undefined;
     const progress = this.widgets.widgetTurn(binding.threadId, turnId);
@@ -834,9 +839,11 @@ export class Bridge {
         updatedAt: Date.now(), progressText: detail.slice(0, 40_000), plan: null, activities: [] } };
       widget = { token, parts: resultParts({ ...result, binding }, detail, token) };
     }
-    this.state.commitFinal(binding, turnId, body, recovery?.advance === false ? undefined : previous, widget);
+    this.state.commitFinal(binding, turnId, body, recovery?.advance === false ? undefined : previous, widget,
+      offer ? this.config.ownerId : undefined);
     const reply = this.state.reply(binding.threadId);
-    if (reply && (!reply.turnId || reply.turnId === turnId)) this.state.clearReply(binding.threadId, reply.inputId);
+    // A replay of an old terminal event can race the acknowledgement of a new turn/start.
+    if (reply && (reply.turnId === turnId || !reply.turnId && !exists)) this.state.clearReply(binding.threadId, reply.inputId);
     if (this.state.turnStop(binding.threadId, turnId)) this.state.markTurnStop(binding.threadId, turnId, 'completed');
     this.finals.delete(`${binding.threadId}/${turnId}`);
     await this.clearTurnPrompts(binding.threadId, turnId);
@@ -1180,14 +1187,20 @@ export class Bridge {
     const topic = integer(message.message_thread_id) ?? null;
     const text = string(message.text).trim();
     const replyId = integer(object(message.reply_to_message).message_id);
-    // Buttons, slash commands and pending renames keep their own conservative operation journals.
-    const inputBinding = topic !== null && !Object.keys(callback).length && !text.startsWith('/') &&
+    // A continuation, unlike other callbacks, submits a new instruction and uses the input journal.
+    const continuation = string(callback.data).startsWith('continue:');
+    const inputBinding = topic !== null && (continuation || !Object.keys(callback).length && !text.startsWith('/') &&
       (!!text || hasAttachment(message)) && !this.state.waitingTopicRenameMenu(topic) &&
-      !(replyId && this.state.topicRenameReply(topic, replyId)) ? this.state.topic(topic) : undefined;
+      !(replyId && this.state.topicRenameReply(topic, replyId))) ? this.state.topic(topic) : undefined;
     if (!this.state.admit(id, topic, !!inputBinding)) { this.state.advance(id); return; }
     if (inputBinding) this.inputStages.set(id, 'checking');
     let acceptedInput = false;
     try {
+      if (continuation) {
+        await this.continueStream(callback, message, inputBinding, id);
+        if (this.inputStages.get(id) !== 'accepted') this.state.finish(id, 'done');
+        return;
+      }
       if (Object.keys(callback).length && string(callback.data).startsWith('tr:')) {
         await this.topicRenames.callback(callback, message, topic); this.state.finish(id, 'done'); return;
       }
@@ -1312,6 +1325,7 @@ export class Bridge {
     if (/^\/stop(?:\s|$)/u.test(text)) {
       const binding = topicId === null ? undefined : this.state.topic(topicId);
       if (text !== '/stop' || !binding) { this.notice(topicId, 'Send /stop without arguments inside an attached session topic.'); return; }
+      this.state.revokeContinuation(binding.threadId);
       await this.stopCurrentTurn(binding); return;
     }
     if (/^\/clear(?:\s|$)/u.test(text)) {
@@ -1736,6 +1750,60 @@ export class Bridge {
     return true;
   }
 
+  private async continueStream(callback: Json, message: Json, binding: Binding | undefined, inputId: number): Promise<void> {
+    const token = /^continue:([a-f0-9-]{36})$/u.exec(string(callback.data))?.[1];
+    const messageId = integer(message.message_id);
+    const click = token && binding && messageId && messageId > 0 ?
+      { token, binding, ownerId: this.config.ownerId, messageId } : undefined;
+    const receipt = click && this.state.continuation(click);
+    const attachment = binding && this.attached.get(binding.threadId);
+    const ready = !!receipt && !!attachment;
+    try {
+      await this.telegram.call('answerCallbackQuery', { callback_query_id: callback.id,
+        text: ready ? 'Checking the latest turn…' : 'This continuation is no longer available here.' });
+    } catch { /* A callback acknowledgement does not authorize or cancel a write. */ }
+    if (!binding || !click || !receipt || !attachment) return;
+    const { threadId, topicId, cwd, lastTurn } = binding;
+    const eligible = (): boolean => !this.closed && this.attached.get(threadId) === attachment &&
+      this.config.ownerId === click.ownerId && !this.config.ignoredThreadIds?.includes(threadId) && this.allowed(cwd, threadId) &&
+      !this.closingSessions.has(threadId) && !this.connectingSessions.has(threadId) && !this.state.resettingTopic(topicId) &&
+      !this.state.retiredSession(threadId) && !this.state.archivedSession(threadId) && !this.state.topicOperation(threadId) &&
+      !this.state.pendingTurnStops(threadId).length && !!this.state.continuation(click) &&
+      !this.codex.hasThreadRequest?.(threadId) &&
+      ![...this.agentSubscriptions].some(([child, root]) => root === threadId && this.codex.hasThreadRequest?.(child)) &&
+      ![...this.prompts.values()].some(p => p.binding.threadId === threadId && (this.pending(p) || this.codex.hasRequest(p.request.id)));
+    const idle = async (): Promise<boolean> => {
+      const thread = await this.codex.read(threadId, 3000);
+      const status = object(thread.status);
+      return eligible() && thread.id === threadId && thread.cwd === cwd && thread.ephemeral !== true && !thread.parentThreadId &&
+        thread.canAcceptDirectInput === true && ['cli', 'vscode', 'appServer'].includes(string(thread.source)) &&
+        ['idle', 'systemError'].includes(string(status.type)) && !array(status.activeFlags).length;
+    };
+    if (!eligible() || !await idle()) throw new InputCheckError('This conversation has changed or is waiting for input.');
+    if (this.codex.asyncQuestions && (await this.codex.asyncQuestions(threadId, this.state.hostSince(threadId), this.state.asyncAnswerIds(threadId)))
+      .some(q => this.state.turnStop(threadId, q.turnId)?.status !== 'completed'))
+      throw new InputCheckError('Answer the pending question before continuing.');
+    if (!await idle())
+      throw new InputCheckError('This session is busy or no longer available here.');
+    // Another turn may have started AND finished while checking questions or permissions.
+    const turns = await this.codex.turns(threadId, 3000);
+    if (!eligible() || !turns[0] || turns[0].id !== lastTurn || !streamFailure(turns[0]) || turns.some(turn => turn.status === 'inProgress'))
+      throw new InputCheckError('This interruption is no longer the latest failed turn.');
+    try {
+      // No await between the final check, durable reservation, and start. Never steer an active turn.
+      await this.awaitAssistant(threadId, inputId, null, () => this.codex.start(threadId, CONTINUE_INSTRUCTION),
+        binding.taskName ?? undefined, click);
+    } finally {
+      if (this.inputStages.get(inputId) !== 'checking') {
+        const reader = receipt.reader ? [[{ text: 'Text version', callback_data: `a:${receipt.reader}` }]] : [];
+        try {
+          await this.telegram.call('editMessageReplyMarkup', { chat_id: click.ownerId, message_id: click.messageId,
+            reply_markup: { inline_keyboard: reader } });
+        } catch { /* A stale button cannot reuse the consumed reservation. */ }
+      }
+    }
+  }
+
   private async sendInput(binding: Binding, inputId: number, prompt: string | UserInput[], requireIdle = false,
     expected?: { signature: string; anchorTurnId: string | null }): Promise<boolean> {
     const attachment = this.attached.get(binding.threadId);
@@ -1790,15 +1858,13 @@ export class Bridge {
         taskTitle([{ type: 'userMessage', content: typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt }]));
     return true;
   }
-  private async awaitAssistant(threadId: string, inputId: number, turnId: string | null, write: () => Promise<unknown>, task?: string): Promise<void> {
+  private async awaitAssistant(threadId: string, inputId: number, turnId: string | null, write: () => Promise<unknown>, task?: string, click?: StreamClick): Promise<void> {
     const binding = this.state.binding(threadId);
-    this.state.awaitReply(threadId, inputId, turnId);
     const tracked = this.inputStages.get(inputId) === 'checking';
+    if (!this.state.reserveReply(threadId, inputId, turnId, tracked, click))
+      throw new InputCheckError('This continuation is no longer available.');
     try {
-      if (tracked) {
-        this.state.beginInputWrite(inputId);
-        this.inputStages.set(inputId, 'dispatching');
-      }
+      if (tracked) this.inputStages.set(inputId, 'dispatching');
       const result = object(await write());
       if (tracked) {
         this.inputStages.set(inputId, 'accepted');

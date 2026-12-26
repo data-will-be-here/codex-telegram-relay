@@ -81,6 +81,7 @@ export interface Codex {
   steer(threadId: string, turnId: string, text: string | UserInput[]): Promise<unknown>;
   respond(id: string | number, result: Json): Promise<void>;
   hasRequest(id: string | number): boolean;
+  hasThreadRequest?(threadId: string): boolean;
 }
 
 export interface Telegram {
