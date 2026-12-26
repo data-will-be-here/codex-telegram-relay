@@ -150,6 +150,9 @@ export class Topics {
     const operation = this.state.topicOperation(session.id);
     if (!operation) throw new Error(`This session has a saved binding to topic #${this.state.binding(session.id)!.topicId}; no topic creation is awaiting recovery. No replacement was created.`);
     if (operation.status === 'creating') throw new Error('Topic creation is still in progress. Wait for its result.');
+    const remaining = Math.ceil((operation.retryAt - Date.now()) / 1000);
+    if (operation.status === 'retry' && remaining > 0)
+      throw new Error(`Telegram asked to wait. Try again in ${remaining} second${remaining === 1 ? '' : 's'} or use /bind ${session.id} in an existing topic.`);
     this.state.retryTopic(session.id);
     return this.ensure(session);
   }

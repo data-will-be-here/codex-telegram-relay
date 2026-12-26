@@ -1,10 +1,10 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { approvalCardIdentity, approvalIdentity, approvalMessage, approvalDisplayMessage, approvalOverview, approvalDetailsMessage } from './approvals.js';
-import { allowedSessionDirectory, type Config } from './config.js';
-import { FirstMessageRequiredError, isMissingThread, RpcError } from './codex.js';
+import { allowedSessionDirectory, sessionDirectoryAccess, type Config } from './config.js';
+import { FirstMessageRequiredError, isMissingThread, RECENT_TURNS, RpcError } from './codex.js';
 import { Drafts } from './drafts.js';
 import { commandHelp } from './commands.js';
-import { State, FILE_TOO_LARGE, fileReviewError, type ApprovalCard } from './state.js';
+import { State, DeliveryQueueFullError, FILE_TOO_LARGE, fileReviewError, type ApprovalCard } from './state.js';
 import { Topics } from './topics.js';
 import { TopicRenames } from './topic-renames.js';
 import { Attachments, AttachmentError } from './attachments.js';
@@ -24,6 +24,7 @@ import { formatLimits } from './limits.js';
 import { limitMeters } from './limits.js';
 import { Screens } from './screens.js';
 import { taskTitle } from './tasks.js';
+import { CONTINUE_HINT, CONTINUE_INSTRUCTION, streamFailure, type StreamClick } from './stream-recovery.js';
 import { MCP_APPROVAL_TITLE, MCP_ELICITATION, mcpReview, needsRailwayReview, type McpReview } from './mcp-approval.js';
 import { array, integer, object, string, displayName, type AgentOrigin, type Binding, type Codex, type Json, type RpcRequest, type Telegram, type UserInput } from './types.js';
 
@@ -34,6 +35,7 @@ interface Prompt {
   approval?: ApprovalCard;
   missingDiff?: boolean;
   approvalMarkup?: Json;
+  waitingForSpace?: { enqueue: (key: string) => void; attachment: symbol; owner: number; attemptedAt: number };
   refreshAfter?: number;
   refreshAttempts?: number;
   refreshing?: boolean;
@@ -60,16 +62,30 @@ function isAsyncAnswer(item: Json): boolean {
     !!string(item.id) && !!string(item.text).trim() && moderation.moderated !== true && object(moderation.display).mode !== 'hide';
 }
 
+function hasAttachment(message: Json): boolean {
+  return ['photo', 'document', 'voice', 'audio', 'video', 'video_note', 'animation'].some(key => message[key]);
+}
+
+// Only local checks can supply details for a persisted notice. Native errors may quote private input.
+class InputCheckError extends RpcError {
+  constructor(reason: string) { super(reason + ' No instruction was sent.', false); }
+}
+
 export class Bridge {
-  private attached = new Set<string>();
+  // A fresh identity on every attach invalidates pending checks even when the thread ID is reused.
+  private attached = new Map<string, symbol>();
   private agentSubscriptions = new Map<string, string>();
   private observedUnmaterialized = new Set<string>();
   private prompts = new Map<string, Prompt>();
+  // Only live input stages, never command content. A native acknowledgement survives later local errors.
+  private inputStages = new Map<number, 'checking' | 'dispatching' | 'accepted'>();
   private finals = new Map<string, string>();
+  private completing = new Set<string>();
   private fileChanges = new Map<string, unknown[]>();
   private generation = randomUUID();
   private discovering = false;
   private approvalRefreshAt = 0;
+  private nextApprovalAdmissionAt = 0;
   private startedAt = Date.now();
   private topics: Topics;
   private topicRenames: TopicRenames;
@@ -166,14 +182,14 @@ export class Bridge {
     } };
   }
   private async connectCreated(binding: Binding): Promise<void> {
-    for (const id of this.attached) if (this.state.retiredSession(id)) {
+    for (const id of this.attached.keys()) if (this.state.retiredSession(id)) {
       for (const [childId, rootId] of this.agentSubscriptions) if (rootId === id) this.state.enqueueUnsubscribe(childId, binding.threadId);
       this.attached.delete(id); this.drafts.finish(id); await this.retireTopicPrompts(id);
     }
     if (this.state.archivedSession(binding.threadId) && !await this.codex.nonArchivedThread?.(binding.threadId)) throw new RpcError('The saved session is archived.', false);
     if (this.closingSessions.has(binding.threadId) || !this.allowed(binding.cwd, binding.threadId) || this.config.ignoredThreadIds?.includes(binding.threadId)) throw new RpcError('New session is no longer eligible.', false);
     if (binding.lastTurn === null) this.state.baseline(binding.threadId, '-');
-    this.attached.add(binding.threadId);
+    this.attached.set(binding.threadId, Symbol());
     this.connectingSessions.add(binding.threadId);
     try {
       const thread = await this.codex.attach(binding.threadId);
@@ -458,19 +474,40 @@ export class Bridge {
   }
 
   /** File exports require a still-loaded, attached session and its original destination. */
-  async allowsFile(binding: Binding): Promise<boolean> {
-    const eligible = (): boolean => this.attached.has(binding.threadId) &&
-      this.state.binding(binding.threadId)?.topicId === binding.topicId && !this.state.topicOperation(binding.threadId) &&
-      !this.config.ignoredThreadIds?.includes(binding.threadId);
-    if (!eligible() || !(await this.codex.list(session => session.id === binding.threadId)).some(session => session.id === binding.threadId)) return false;
-    const current = await this.codex.read(binding.threadId, 1000);
-    return string(current.cwd) === binding.cwd && this.allowed(binding.cwd, binding.threadId) && eligible();
+  async allowsFile(binding: Binding): Promise<boolean | 'unavailable'> {
+    const id = binding.threadId;
+    const attached = this.attached.get(id);
+    const eligible = (): boolean => {
+      const saved = this.state.binding(id);
+      return saved?.topicId === binding.topicId && saved.cwd === binding.cwd && !this.state.topicOperation(id) &&
+        !this.state.archivedSession(id) && !this.state.resettingTopic(binding.topicId) && !this.closingSessions.has(id) &&
+        !this.config.ignoredThreadIds?.includes(id);
+    };
+    if (!eligible()) return false;
+    if (this.closed) return 'unavailable';
+    try {
+      const listed = (await this.codex.list(session => session.id === id)).find(session => session.id === id);
+      if (listed && listed.cwd !== binding.cwd) return false;
+      // Discovery skips temporarily unreadable metadata. A loaded ID alone cannot authorize an upload.
+      if (!listed && (!this.codex.loaded || !(await this.codex.loaded()).includes(id))) return false;
+      const current = await this.codex.read(id, 1000);
+      if (current.id !== id || current.cwd !== binding.cwd || object(current.status).type === 'notLoaded' || !eligible()) return false;
+      if (!listed) return 'unavailable';
+    } catch (error) {
+      // Only a read failed. The file worker will recheck the full route, grant and original expiry.
+      return isMissingThread(error, id) || !eligible() ? false : 'unavailable';
+    }
+    if (!this.allowed(binding.cwd, id)) return false;
+    // A remounted project can be readable before discovery has reattached its loaded native session.
+    return !this.closed && !!attached && this.attached.get(id) === attached && !this.connectingSessions.has(id) ? true : 'unavailable';
   }
 
   async discover(): Promise<void> {
     if (this.discovering) return;
     this.discovering = true;
     try {
+      this.state.retireDeniedFinals((id, cwd) => !!this.config.ignoredThreadIds?.includes(id) ||
+        sessionDirectoryAccess(cwd, this.config, this.state.ownsScratch(cwd, id)) === 'denied');
       await this.topics.retryPendingTitles();
       const nameVersions = new Map(this.nameVersions);
       const readSessions = () => this.codex.list(session => !this.state.retiredSession(session.id) && !this.closingSessions.has(session.id) &&
@@ -479,7 +516,7 @@ export class Bridge {
       if (await this.newSessions.restore(sessions.map(session => session.id), this.closingSessions)) sessions = await readSessions();
       const loaded = new Set(sessions.map(s => s.id));
       for (const id of this.nameVersions.keys()) if (!loaded.has(id)) this.nameVersions.delete(id);
-      for (const id of this.attached) if (!loaded.has(id) && !this.closingSessions.has(id)) { this.attached.delete(id); this.drafts.finish(id); }
+      for (const id of this.attached.keys()) if (!loaded.has(id) && !this.closingSessions.has(id)) { this.attached.delete(id); this.drafts.finish(id); }
       for (const id of this.observedUnmaterialized) if (!loaded.has(id)) this.observedUnmaterialized.delete(id);
       for (const session of sessions) {
         if (this.newSessions.busy(session.id, session.threadSource) || this.closingSessions.has(session.id)) continue;
@@ -499,6 +536,8 @@ export class Bridge {
           if ((this.nameVersions.get(session.id) ?? 0) === (nameVersions.get(session.id) ?? 0)) this.state.sessionName(session.id, session.name);
           binding = this.state.binding(session.id)!;
           if (this.attached.has(session.id) && previous?.topicId === binding.topicId) {
+            const pending = this.pendingFinals(binding);
+            if (pending.length) await this.reconcileFinals(binding, pending, await this.codex.turns(session.id, 3000));
             await this.reconcileTurnStops(binding); await this.syncAsyncQuestions(binding); continue;
           }
           if (previous && previous.topicId !== binding.topicId) {
@@ -512,7 +551,7 @@ export class Bridge {
           }
           this.observedUnmaterialized.delete(session.id); // Baseline now preserves the first answer across attachment retries.
           if (this.closingSessions.has(session.id) || this.state.archivedSession(session.id)) continue;
-          this.attached.add(session.id);
+          this.attached.set(session.id, Symbol());
           this.connectingSessions.add(session.id);
           try { await this.codex.attach(session.id); }
           finally { this.connectingSessions.delete(session.id); }
@@ -602,7 +641,11 @@ export class Bridge {
     }
   }
 
+  private pendingFinals(binding: Binding): string[] {
+    return this.state.pendingFinals(binding).filter(id => !this.completing.has(`${binding.threadId}/${id}`));
+  }
   async catchUp(binding: Binding): Promise<void> {
+    const pending = this.pendingFinals(binding);
     const turns = await this.codex.turns(binding.threadId);
     const active = turns.find(turn => turn.status === 'inProgress');
     const observedSince = active && this.state.widgetCard(binding.threadId, string(active.id))?.createdAt;
@@ -623,6 +666,29 @@ export class Bridge {
       }
     }
     for (const turn of missed.reverse()) await this.complete(binding, turn);
+    if (pending.length) await this.reconcileFinals(binding, pending, turns);
+  }
+
+  private async reconcileFinals(binding: Binding, pending: string[], turns: Json[]): Promise<void> {
+    // Only recover explicitly observed gaps. Never widen history or rewind past a newer delivery.
+    for (const turnId of pending) {
+      const current = this.state.binding(binding.threadId);
+      if (this.closed || !this.attached.has(binding.threadId) || current?.topicId !== binding.topicId || current.cwd !== binding.cwd ||
+          this.state.topicOperation(binding.threadId) || this.config.ignoredThreadIds?.includes(binding.threadId) || !this.allowed(binding.cwd, binding.threadId)) return;
+      if (this.completing.has(`${binding.threadId}/${turnId}`) || this.state.deliveryExists(`final/${binding.threadId}/${turnId}`)) continue;
+      const index = turns.findIndex(turn => turn.id === turnId);
+      const turn = turns[index];
+      if (turn) {
+        const baseline = current.lastTurn;
+        const advance = baseline === '-' || turns.findIndex(t => t.id === baseline) > index;
+        await this.complete(current, turn, { baseline, advance });
+      } else {
+        const full = turns.length >= RECENT_TURNS;
+        const window = full ? `the last ${RECENT_TURNS} turns` : 'the available history after repeated checks';
+        const warning = `A completed reply (turn ${turnId.slice(0, 12)}) was not found in ${window}. Check this conversation in Codex before repeating an instruction.`;
+        if (this.state.reportFinalGap(current, turnId, warning, full)) this.finals.delete(`${binding.threadId}/${turnId}`);
+      }
+    }
   }
 
   async notification(method: string, params: Json): Promise<void> {
@@ -685,7 +751,8 @@ export class Bridge {
       }
       if (item.type === 'agentMessage' && ['commentary', 'partial_answer'].includes(string(item.phase)) && string(item.text).trim()) {
         const reply = this.state.reply(threadId);
-        const matchingReply = reply && (!reply.turnId || reply.turnId === params.turnId);
+        const matchingReply = reply && (reply.turnId ? reply.turnId === params.turnId :
+          !this.state.deliveryExists(`final/${threadId}/${string(params.turnId)}`));
         const all = this.state.messageMode() === 'all';
         if ((all || matchingReply) && !this.widgets.usesCard(threadId, string(params.turnId)) && await this.stillAllowed(binding)) {
           const itemId = string(item.id) || createHash('sha256').update(string(item.text)).digest('hex');
@@ -699,7 +766,15 @@ export class Bridge {
         this.finals.set(`${threadId}/${string(params.turnId)}`, string(item.text));
       }
     } else if (method === 'turn/completed') {
-      await this.complete(binding, object(params.turn));
+      const turn = object(params.turn);
+      const turnId = string(turn.id);
+      if (!turnId || !['completed', 'failed', 'interrupted'].includes(string(turn.status))) return;
+      const key = `${threadId}/${turnId}`;
+      if (this.completing.has(key)) return;
+      const original = this.state.expectFinal(binding, turnId);
+      this.completing.add(key);
+      try { await this.complete(binding, turn, original === undefined ? undefined : { baseline: original, advance: true }); }
+      finally { this.completing.delete(key); }
     }
   }
 
@@ -727,7 +802,7 @@ export class Bridge {
     if (!turnId) return;
     const status = string(turn.status);
     if (!['completed', 'failed', 'interrupted'].includes(status)) return;
-    const previous = recovery?.baseline ?? this.state.binding(binding.threadId)?.lastTurn ?? null;
+    const previous = recovery ? recovery.baseline : this.state.binding(binding.threadId)?.lastTurn ?? null;
     if (!await this.stillAllowed(binding, recovery ? 1000 : undefined)) return;
     this.state.rememberTask(binding.threadId, turnId, taskTitle(array(turn.items)));
     binding = this.state.turnBinding(binding, turnId);
@@ -744,26 +819,31 @@ export class Bridge {
       if (!await this.stillAllowed(binding, recovery ? 1000 : undefined)) return;
     }
     const currentBinding = this.state.binding(binding.threadId);
-    if (this.closed || currentBinding?.topicId !== binding.topicId || currentBinding.cwd !== binding.cwd || this.state.topicOperation(binding.threadId) || this.config.ignoredThreadIds?.includes(binding.threadId)) return;
+    if (this.closed || !this.attached.has(binding.threadId) || currentBinding?.topicId !== binding.topicId || currentBinding.cwd !== binding.cwd ||
+        this.state.topicOperation(binding.threadId) || this.config.ignoredThreadIds?.includes(binding.threadId) || !this.allowed(binding.cwd, binding.threadId)) return;
     const header = status === 'completed' ? '✅ Turn finished' : status === 'interrupted' ? '⏹ Turn interrupted' : '❌ Turn failed';
     const error = string(object(turn.error).message);
     const key = `final/${binding.threadId}/${turnId}`; const exists = this.state.deliveryExists(key);
     const hasAsyncAnswer = !exists && this.enqueueAsyncAnswers(binding, turnId, items);
-    const detail = text || error || (hasAsyncAnswer && status === 'completed' ? '' : 'See the terminal for details.');
+    const failure = streamFailure(turn);
+    const offer = failure && !this.state.turnStop(binding.threadId, turnId) && recovery?.advance !== false;
+    const detail = failure ? [failure, offer && CONTINUE_HINT, text].filter(Boolean).join('\n\n') :
+      text || error || (hasAsyncAnswer && status === 'completed' ? '' : 'See the terminal for details.');
     const body = detail ? `${header}\n\n${detail}` : header;
-    let widget = false;
+    let widget: { token: string; parts: ReturnType<typeof resultParts> } | undefined;
     const progress = this.widgets.widgetTurn(binding.threadId, turnId);
     if (!exists && progress && detail) {
       const token = randomBytes(16).toString('hex');
       const result = { ...progress, kind: 'result' as const, snapshot: { ...progress.snapshot, status: status === 'completed' ? 'done' as const : status as 'failed' | 'interrupted',
         finishedAt: progress.snapshot.finishedAt ?? (typeof turn.completedAt === 'number' ? turn.completedAt * 1000 : Date.now()),
         updatedAt: Date.now(), progressText: detail.slice(0, 40_000), plan: null, activities: [] } };
-      widget = this.state.enqueueWidgetAnswer(key, binding, body, token, resultParts({ ...result, binding }, detail, token));
+      widget = { token, parts: resultParts({ ...result, binding }, detail, token) };
     }
-    if (!widget) this.state.enqueue(key, binding.topicId, body, null, binding.cwd, binding.threadId, displayName(binding));
-    if (!exists && recovery?.advance !== false) this.state.baselineIfCurrent(binding.threadId, turnId, previous);
+    this.state.commitFinal(binding, turnId, body, recovery?.advance === false ? undefined : previous, widget,
+      offer ? this.config.ownerId : undefined);
     const reply = this.state.reply(binding.threadId);
-    if (reply && (!reply.turnId || reply.turnId === turnId)) this.state.clearReply(binding.threadId, reply.inputId);
+    // A replay of an old terminal event can race the acknowledgement of a new turn/start.
+    if (reply && (reply.turnId === turnId || !reply.turnId && !exists)) this.state.clearReply(binding.threadId, reply.inputId);
     if (this.state.turnStop(binding.threadId, turnId)) this.state.markTurnStop(binding.threadId, turnId, 'completed');
     this.finals.delete(`${binding.threadId}/${turnId}`);
     await this.clearTurnPrompts(binding.threadId, turnId);
@@ -828,8 +908,9 @@ export class Bridge {
       const current = this.state.binding(binding.threadId);
       if (this.closed || !this.codex.hasRequest(request.id) || current?.topicId !== binding.topicId || current.cwd !== binding.cwd) return;
       prompt.mcp = mcpReview(request.params, items);
-      if (prompt.mcp.supported) {
-        if (prompt.mcp.allow) prompt.options.set('a', { action: 'accept', content: {} });
+      if (request.params.mode === 'form') {
+        // Declining or cancelling a form requires no field values. Never synthesize an acceptance.
+        if (prompt.mcp.supported && prompt.mcp.allow) prompt.options.set('a', { action: 'accept', content: {} });
         prompt.options.set('d', { action: 'decline', content: null });
         prompt.options.set('c', { action: 'cancel', content: null });
       }
@@ -927,16 +1008,85 @@ export class Bridge {
     const markup = this.approvalKeyboard(prompt);
     prompt.approvalMarkup = markup;
     const receipt = this.state.approvalReceipt(key);
-    if (!receipt) enqueue(key);
+    if (!receipt) { this.enqueueApproval(prompt, enqueue); return; }
     prompt.approvalMarkup = this.screens.markup(key, markup)!;
-    if (receipt?.status === 'pending' || receipt?.status === 'held') this.state.approvalMarkup(key, prompt.approvalMarkup, prompt.token);
-    else if (receipt) await this.refreshApproval(prompt);
+    if (receipt.status === 'pending' || receipt.status === 'held') this.state.approvalMarkup(key, prompt.approvalMarkup, prompt.token);
+    else await this.refreshApproval(prompt);
+  }
+
+  private enqueueApproval(prompt: Prompt, enqueue: (key: string) => void): boolean {
+    const key = this.promptKey(prompt);
+    try { enqueue(key); }
+    catch (error) {
+      // Only a definite admission refusal can precede a fresh attempt. Never replay a known outbox row.
+      const attachment = this.attached.get(prompt.binding.threadId);
+      if (!(error instanceof DeliveryQueueFullError) || !attachment || this.state.approvalReceipt(key)) {
+        delete prompt.waitingForSpace;
+        throw error;
+      }
+      prompt.waitingForSpace ??= { enqueue, attachment, owner: this.config.ownerId, attemptedAt: 0 };
+      return false;
+    }
+    delete prompt.waitingForSpace;
+    prompt.approvalMarkup = this.screens.markup(key, this.approvalKeyboard(prompt))!;
+    return true;
+  }
+
+  private async retryApprovalAdmission(prompt: Prompt): Promise<boolean> {
+    const waiting = prompt.waitingForSpace;
+    if (!waiting || prompt.refreshing) return false;
+    const { threadId, topicId, cwd } = prompt.binding;
+    const current = () => {
+      const saved = this.state.binding(threadId);
+      if (this.closed || this.prompts.get(prompt.token) !== prompt || !this.pending(prompt) ||
+          this.config.ownerId !== waiting.owner || this.attached.get(threadId) !== waiting.attachment ||
+          saved?.topicId !== topicId || saved.cwd !== cwd || this.state.topicOperation(threadId) ||
+          this.state.archivedSession(threadId) || this.closingSessions.has(threadId) || this.state.resettingTopic(topicId) ||
+          this.config.ignoredThreadIds?.includes(threadId)) return 'denied';
+      return sessionDirectoryAccess(cwd, this.config, this.state.ownsScratch(cwd, threadId));
+    };
+    prompt.refreshing = true;
+    waiting.attemptedAt = Date.now();
+    this.nextApprovalAdmissionAt = waiting.attemptedAt + 1000;
+    try {
+      // Check without detaching the session when a mounted directory temporarily disappears.
+      const before = current();
+      if (before === 'unavailable') return false;
+      let verified = false;
+      if (before === 'allowed') {
+        try {
+          const origin = string(prompt.request.params.threadId) || threadId;
+          if (origin === threadId) {
+            const live = await this.codex.read(threadId, 1000);
+            verified = live.id === threadId && live.cwd === cwd && object(live.status).type !== 'notLoaded';
+          } else verified = await this.promptAllowed(prompt);
+        } catch (error) {
+          if (error instanceof RpcError) return false;
+          throw error;
+        }
+      }
+      const after = current();
+      if (verified && after === 'unavailable') return false;
+      if (!verified || after !== 'allowed') {
+        delete prompt.waitingForSpace;
+        if (this.prompts.get(prompt.token) === prompt) this.prompts.delete(prompt.token);
+        return false;
+      }
+      if (this.state.approvalReceipt(this.promptKey(prompt))) { delete prompt.waitingForSpace; return false; }
+      return this.enqueueApproval(prompt, waiting.enqueue);
+    } finally { prompt.refreshing = false; }
   }
 
   /** Refresh known card controls; edits never manufacture another message after a lost acknowledgement. */
   async flushApproval(): Promise<boolean> {
-    for (const prompt of this.prompts.values()) if (await this.refreshApproval(prompt)) return true;
-    return false;
+    let waiting: Prompt | undefined;
+    for (const prompt of this.prompts.values()) {
+      if (prompt.waitingForSpace) {
+        if (!prompt.refreshing && prompt.waitingForSpace.attemptedAt < (waiting?.waitingForSpace?.attemptedAt ?? Infinity)) waiting = prompt;
+      } else if (await this.refreshApproval(prompt)) return true;
+    }
+    // At most one admission check per second. A refusal must let output drain ordinary work.
+    return waiting && Date.now() >= this.nextApprovalAdmissionAt ? this.retryApprovalAdmission(waiting) : false;
   }
 
   private async refreshApproval(prompt: Prompt): Promise<boolean> {
@@ -950,6 +1100,7 @@ export class Bridge {
       prompt.refreshAfter = Infinity; return true;
     }
     if (receipt.status === 'sent' && JSON.stringify(receipt.markup) === JSON.stringify(prompt.approvalMarkup)) return false;
+    if (receipt.status === 'sent' && this.state.deliveryLimit.retryAt(this.config.ownerId) > Date.now()) return false;
     prompt.refreshing = true;
     this.approvalRefreshAt = Date.now() + 1000;
     let editing = false;
@@ -957,6 +1108,7 @@ export class Bridge {
       if (!await this.promptAllowed(prompt)) { await this.clearPrompt(prompt); return true; }
       if (this.prompts.get(prompt.token) !== prompt || !this.pending(prompt)) return false;
       if (receipt.status === 'held') return this.state.approvalMarkup(key, prompt.approvalMarkup, prompt.token);
+      if (this.state.deliveryLimit.retryAt(this.config.ownerId) > Date.now()) return false;
       try {
         editing = true;
         await this.telegram.call('editMessageReplyMarkup', { chat_id: this.config.ownerId, message_id: receipt.messageId, reply_markup: prompt.approvalMarkup });
@@ -970,6 +1122,7 @@ export class Bridge {
       this.state.approvalMarkup(key, prompt.approvalMarkup, prompt.token);
       prompt.refreshAttempts = 0;
     } catch (error) {
+      const retryAt = error instanceof TelegramError && error.status === 429 ? this.state.deliveryLimit.defer(this.config.ownerId, error.retryAfter ?? 2) : undefined;
       const binding = this.state.binding(prompt.binding.threadId);
       if (this.prompts.get(prompt.token) !== prompt || !this.pending(prompt) ||
           binding?.topicId !== prompt.binding.topicId || binding.cwd !== prompt.binding.cwd) return true;
@@ -979,8 +1132,7 @@ export class Bridge {
         prompt.refreshAfter = Infinity;
       } else {
         prompt.refreshAttempts = Math.min((prompt.refreshAttempts ?? 0) + 1, 5);
-        const seconds = error instanceof TelegramError && error.status === 429 ? Math.min(Math.max(error.retryAfter ?? 2, 1), 60) : Math.min(2 ** prompt.refreshAttempts, 30);
-        prompt.refreshAfter = Date.now() + seconds * 1000;
+        prompt.refreshAfter = retryAt ?? Date.now() + Math.min(2 ** prompt.refreshAttempts, 30) * 1000;
         this.approvalRefreshAt = prompt.refreshAfter;
       }
     } finally {
@@ -1009,8 +1161,13 @@ export class Bridge {
     if (!binding || binding.topicId !== subject.topicId || binding.cwd !== subject.cwd ||
         this.config.ignoredThreadIds?.includes(binding.threadId) || !this.allowed(binding.cwd, binding.threadId) ||
         pinned.message_thread_id !== undefined && pinned.message_thread_id !== binding.topicId) return;
-    this.state.enqueueScreen(`notice/widget-pin-cleanup/${this.config.ownerId}/${serviceId}`, binding.topicId, '', null,
-      [{ method: 'deleteMessage', params: { chat_id: this.config.ownerId, message_id: serviceId } }]);
+    try {
+      this.state.enqueueScreen(`notice/widget-pin-cleanup/${this.config.ownerId}/${serviceId}`, binding.topicId, '', null,
+        [{ method: 'deleteMessage', params: { chat_id: this.config.ownerId, message_id: serviceId } }]);
+    } catch (error) {
+      // Optional cleanup must not block polling when all delivery slots are occupied.
+      if (!(error instanceof DeliveryQueueFullError)) throw error;
+    }
   }
 
   async update(update: Json): Promise<void> {
@@ -1028,9 +1185,22 @@ export class Bridge {
       this.state.advance(id); return;
     }
     const topic = integer(message.message_thread_id) ?? null;
-    if (!this.state.admit(id, topic)) { this.state.advance(id); return; }
+    const text = string(message.text).trim();
+    const replyId = integer(object(message.reply_to_message).message_id);
+    // A continuation, unlike other callbacks, submits a new instruction and uses the input journal.
+    const continuation = string(callback.data).startsWith('continue:');
+    const inputBinding = topic !== null && (continuation || !Object.keys(callback).length && !text.startsWith('/') &&
+      (!!text || hasAttachment(message)) && !this.state.waitingTopicRenameMenu(topic) &&
+      !(replyId && this.state.topicRenameReply(topic, replyId))) ? this.state.topic(topic) : undefined;
+    if (!this.state.admit(id, topic, !!inputBinding)) { this.state.advance(id); return; }
+    if (inputBinding) this.inputStages.set(id, 'checking');
     let acceptedInput = false;
     try {
+      if (continuation) {
+        await this.continueStream(callback, message, inputBinding, id);
+        if (this.inputStages.get(id) !== 'accepted') this.state.finish(id, 'done');
+        return;
+      }
       if (Object.keys(callback).length && string(callback.data).startsWith('tr:')) {
         await this.topicRenames.callback(callback, message, topic); this.state.finish(id, 'done'); return;
       }
@@ -1071,14 +1241,35 @@ export class Bridge {
       }
       if (Object.keys(callback).length) await this.callback(callback, message, topic, id);
       else acceptedInput = await this.message(message, topic, id) === true;
-      this.state.finish(id, 'done');
+      if (this.inputStages.get(id) !== 'accepted') this.state.finish(id, 'done');
     } catch (error) {
-      if (error instanceof AttachmentError) { this.state.finish(id, 'rejected'); this.notice(topic, error.message); return; }
-      if (error instanceof RpcError && !error.uncertain) { this.state.finish(id, 'rejected'); this.notice(topic, error.message + '\nNo instruction was accepted. You can retry after resolving this issue.'); return; }
-      this.state.finish(id, 'uncertain');
-      this.notice(topic, '⚠️ Delivery could not be confirmed. Do not resend yet. After reconnection, check this topic for replies and use /approvals or /questions to check for pending requests. These checks cannot confirm delivery.');
-      throw error;
-    } finally { this.state.advance(id); }
+      const stage = this.inputStages.get(id);
+      const notify = (text: string): void => {
+        if (inputBinding) this.state.enqueue(`attention/input-status/${id}`, topic, text, null, inputBinding.cwd, inputBinding.threadId);
+        else this.notice(topic, text);
+      };
+      if (stage === 'checking') {
+        this.state.finish(id, 'not_sent');
+        notify(error instanceof AttachmentError || error instanceof InputCheckError ? error.message :
+          'No instruction was sent. Check the relay connection and try again.');
+        return;
+      }
+      if (stage === 'accepted') {
+        if (this.state.inputStatus(id) !== 'done') this.state.finish(id, 'done');
+        notify('Codex accepted your instruction, but the relay could not finish tracking its reply. Check the conversation in Codex before repeating it.');
+        acceptedInput = true;
+      } else {
+        if (error instanceof AttachmentError && !stage) { this.state.finish(id, 'rejected'); this.notice(topic, error.message); return; }
+        if (error instanceof RpcError && !error.uncertain) {
+          this.state.finish(id, 'rejected');
+          notify((stage ? 'Codex did not accept the request.' : error.message) + '\nNo instruction was accepted. You can retry after resolving this issue.');
+          return;
+        }
+        this.state.finish(id, 'uncertain');
+        notify('⚠️ Delivery could not be confirmed. Do not resend yet. After reconnection, check this topic for replies and use /approvals or /questions to check for pending requests. These checks cannot confirm delivery.');
+        throw error;
+      }
+    } finally { this.inputStages.delete(id); this.state.advance(id); }
     if (acceptedInput) await this.reactToInput(message);
   }
 
@@ -1094,14 +1285,15 @@ export class Bridge {
 
   private async message(message: Json, topicId: number | null, inputId: number): Promise<boolean | void> {
     if (await this.topicRenames.message(message, topicId)) return;
-    if (['photo', 'document', 'voice', 'audio', 'video', 'video_note', 'animation'].some(key => message[key])) {
+    if (hasAttachment(message)) {
       return this.mediaMessage(message, topicId, inputId);
     }
     const text = string(message.text).trim();
     if (!text) return;
     if (/^\/approvals(?:\s|$)/u.test(text)) {
       if (text !== '/approvals' || topicId === null) { this.notice(topicId, 'Send /approvals without arguments inside a session topic.'); return; }
-      const pending = [...this.prompts.values()].filter(p => p.approval && (p.options.size || p.missingDiff) && p.binding.topicId === topicId && this.pending(p));
+      const pending = [...this.prompts.values()].filter(p => p.approval && (p.mcp || p.options.size || p.missingDiff) &&
+        p.binding.topicId === topicId && this.pending(p));
       if (!pending.length) {
         const binding = this.state.topic(topicId);
         if (binding) {
@@ -1133,6 +1325,7 @@ export class Bridge {
     if (/^\/stop(?:\s|$)/u.test(text)) {
       const binding = topicId === null ? undefined : this.state.topic(topicId);
       if (text !== '/stop' || !binding) { this.notice(topicId, 'Send /stop without arguments inside an attached session topic.'); return; }
+      this.state.revokeContinuation(binding.threadId);
       await this.stopCurrentTurn(binding); return;
     }
     if (/^\/clear(?:\s|$)/u.test(text)) {
@@ -1149,7 +1342,9 @@ export class Bridge {
       return;
     }
     if (text === '/sessions') {
-      this.screen(topicId, 'Sessions', this.state.bindings().map(b => `${b.title}\n${b.threadId}\nSaved topic: #${b.topicId}${this.config.ignoredThreadIds?.includes(b.threadId) ? ' (ignored)' : this.state.archivedSession(b.threadId) ? ' (closed)' : this.attached.has(b.threadId) ? ' (connected)' : ' (not attached; saved binding only)'}`).join('\n\n') || 'No sessions attached. Open Codex in an eligible project and send its first prompt.'); return;
+      const sessions = this.state.bindings().map(b => `${b.title}\n${b.threadId}\nSaved topic #${b.topicId} · ${this.sessionStatus(b)}`);
+      this.screen(topicId, 'Sessions', sessions.join('\n\n') || 'No saved topics yet. Open Codex in an eligible project and send its first prompt.');
+      return;
     }
     if (text === '/status') { const runtime = this.codex.runtimeInfo?.(); this.screens.enqueue(`attention/status/${randomUUID()}`, topicId, `Connected sessions: ${this.attached.size}\nRelay: ${runtime?.relayVersion ?? 'unknown'}\nProxy: ${runtime?.proxyVersion ?? 'unknown'}\nDaemon: ${runtime?.daemonVersion ?? 'unknown'}\nAPI: ${runtime?.compatibility ?? 'unknown'}\nSession discovery: ${this.config.sessionScope === 'all' ? 'automatic (all projects)' : 'selected projects'}\nView for all topics: ${this.state.viewMode() === 'widgets' ? 'Widgets · experimental' : 'Classic'}\nMessage mode: ${this.state.messageMode()}\nLive previews: ${this.state.streamingEnabled() ? 'on' : 'off'}\nPending final answers: ${this.state.pendingFinalCount()}\nUncertain deliveries: ${this.state.uncertainCount()}\nTopics awaiting recovery: ${this.state.topicOperations().length}\nConfirmed /model and /permissions selections apply to this session and future /new conversations.\nChecked: ${new Date().toISOString()}`, null, { kind: 'info', title: 'Relay status' }, true); return; }
     if (/^\/stream(?:\s|$)/u.test(text)) {
@@ -1274,6 +1469,20 @@ export class Bridge {
     }
   }
 
+  private sessionStatus({ threadId, topicId, cwd }: Binding): string {
+    if (this.config.ignoredThreadIds?.includes(threadId)) return 'Paused — ignored locally';
+    if (this.state.archivedSession(threadId)) return 'Archived';
+    const access = sessionDirectoryAccess(cwd, this.config, this.state.ownsScratch(cwd, threadId));
+    if (access === 'unavailable') return 'Paused — folder unavailable';
+    if (access === 'denied') return 'Paused — outside selected projects';
+    if (this.state.topicOperation(threadId)) return 'Paused — topic recovery';
+    if (this.observedUnmaterialized.has(threadId)) return 'Waiting for first local message';
+    if (this.connectingSessions.has(threadId)) return 'Connecting';
+    if (this.closingSessions.has(threadId)) return 'Closing';
+    if (!this.attached.has(threadId) || this.closed) return 'Not connected';
+    return this.state.resettingTopic(topicId) ? 'Switching sessions' : 'Connected';
+  }
+
   private async connectionStatus(binding: Binding): Promise<string> {
     if (this.config.ignoredThreadIds?.includes(binding.threadId)) return 'This session is ignored. Re-enable it locally before reconnecting.';
     if (!this.allowed(binding.cwd, binding.threadId)) return 'This session is outside your selected projects. Select its project locally before reconnecting.';
@@ -1331,7 +1540,8 @@ export class Bridge {
   private async mediaMessage(message: Json, topicId: number | null, inputId: number): Promise<boolean> {
     const binding = topicId === null ? undefined : this.state.topic(topicId);
     if (!binding) throw new AttachmentError('Send attachments in an attached project topic. No instruction was sent.');
-    if (!this.attached.has(binding.threadId)) throw new AttachmentError(`${await this.connectionStatus(binding)} No attachment was downloaded or instruction sent.`);
+    const attachment = this.attached.get(binding.threadId);
+    if (!attachment) throw new AttachmentError(`${await this.connectionStatus(binding)} No attachment was downloaded or instruction sent.`);
     if (!await this.stillAllowed(binding)) throw new AttachmentError('This session is outside your selected projects. No attachment was downloaded or instruction sent.');
     const caption = string(message.caption).trim();
     if (caption.length > 16_000) throw new AttachmentError('Attachment captions are limited to 16000 characters. No instruction was sent.');
@@ -1347,6 +1557,7 @@ export class Bridge {
       throw new AttachmentError('The attachment could not be saved in the private cache. No instruction was sent.');
     }
     if (!inputs.length) throw new AttachmentError('The attachment could not be identified. No instruction was sent.');
+    if (this.attached.get(binding.threadId) !== attachment) throw new AttachmentError('The session reconnected while downloading the attachment. No instruction was sent.');
     if (question) {
       const text = [caption, ...inputs.map(i => i.type === 'text' ? i.text : `Image file available for inspection: ${JSON.stringify(i.path)}`)].filter(Boolean).join('\n\n');
       return this.answer(question, text, inputId, inputs.filter(i => i.type === 'localImage'));
@@ -1442,8 +1653,9 @@ export class Bridge {
           if (saved) this.state.clearQuestionAnswers(saved.key);
           await this.clearPrompt(prompt);
         } catch (error) {
-          const rejected = error instanceof RpcError && !error.uncertain;
-          this.state.finishAsyncAnswer(prompt.binding.threadId, prompt.asyncCallId, rejected ? 'rejected' : 'uncertain');
+          const stage = this.inputStages.get(inputId);
+          const rejected = stage === 'checking' || stage !== 'accepted' && error instanceof RpcError && !error.uncertain;
+          this.state.finishAsyncAnswer(prompt.binding.threadId, prompt.asyncCallId, rejected ? 'rejected' : stage === 'accepted' ? 'accepted' : 'uncertain');
           if (!rejected) await this.clearPrompt(prompt);
           if (!rejected && saved) this.state.clearQuestionAnswers(saved.key);
           throw error;
@@ -1529,29 +1741,89 @@ export class Bridge {
       prompt.binding.topicId === binding.topicId && this.codex.hasRequest(prompt.request.id));
     if (!pending.length) return false;
     const actionable = pending.find(prompt => prompt.options.size && this.pending(prompt));
-    const prompt = actionable ?? pending[0]!;
-    const advice = actionable ? 'Choose a decision on its card or use /stop.' : 'See the request above or use /stop.';
+    const live = actionable ?? pending.find(prompt => this.pending(prompt));
+    const prompt = live ?? pending[0]!;
+    const advice = actionable ? 'Use the buttons on its card or /approvals to show it again.' :
+      live ? 'Use /approvals to see why this request is waiting.' : 'A decision was already submitted. Check for the tool result in this topic.';
     this.state.enqueue(`attention/mcp-wait/${prompt.approval!.identity}`, binding.topicId,
-      `Codex is waiting on an MCP request. Your message was not forwarded. ${advice}`);
+      `Codex is waiting on an MCP request. Your message was not forwarded. ${advice} Use /stop to interrupt the waiting turn.`);
     return true;
+  }
+
+  private async continueStream(callback: Json, message: Json, binding: Binding | undefined, inputId: number): Promise<void> {
+    const token = /^continue:([a-f0-9-]{36})$/u.exec(string(callback.data))?.[1];
+    const messageId = integer(message.message_id);
+    const click = token && binding && messageId && messageId > 0 ?
+      { token, binding, ownerId: this.config.ownerId, messageId } : undefined;
+    const receipt = click && this.state.continuation(click);
+    const attachment = binding && this.attached.get(binding.threadId);
+    const ready = !!receipt && !!attachment;
+    try {
+      await this.telegram.call('answerCallbackQuery', { callback_query_id: callback.id,
+        text: ready ? 'Checking the latest turn…' : 'This continuation is no longer available here.' });
+    } catch { /* A callback acknowledgement does not authorize or cancel a write. */ }
+    if (!binding || !click || !receipt || !attachment) return;
+    const { threadId, topicId, cwd, lastTurn } = binding;
+    const eligible = (): boolean => !this.closed && this.attached.get(threadId) === attachment &&
+      this.config.ownerId === click.ownerId && !this.config.ignoredThreadIds?.includes(threadId) && this.allowed(cwd, threadId) &&
+      !this.closingSessions.has(threadId) && !this.connectingSessions.has(threadId) && !this.state.resettingTopic(topicId) &&
+      !this.state.retiredSession(threadId) && !this.state.archivedSession(threadId) && !this.state.topicOperation(threadId) &&
+      !this.state.pendingTurnStops(threadId).length && !!this.state.continuation(click) &&
+      !this.codex.hasThreadRequest?.(threadId) &&
+      ![...this.agentSubscriptions].some(([child, root]) => root === threadId && this.codex.hasThreadRequest?.(child)) &&
+      ![...this.prompts.values()].some(p => p.binding.threadId === threadId && (this.pending(p) || this.codex.hasRequest(p.request.id)));
+    const idle = async (): Promise<boolean> => {
+      const thread = await this.codex.read(threadId, 3000);
+      const status = object(thread.status);
+      return eligible() && thread.id === threadId && thread.cwd === cwd && thread.ephemeral !== true && !thread.parentThreadId &&
+        thread.canAcceptDirectInput === true && ['cli', 'vscode', 'appServer'].includes(string(thread.source)) &&
+        ['idle', 'systemError'].includes(string(status.type)) && !array(status.activeFlags).length;
+    };
+    if (!eligible() || !await idle()) throw new InputCheckError('This conversation has changed or is waiting for input.');
+    if (this.codex.asyncQuestions && (await this.codex.asyncQuestions(threadId, this.state.hostSince(threadId), this.state.asyncAnswerIds(threadId)))
+      .some(q => this.state.turnStop(threadId, q.turnId)?.status !== 'completed'))
+      throw new InputCheckError('Answer the pending question before continuing.');
+    if (!await idle())
+      throw new InputCheckError('This session is busy or no longer available here.');
+    // Another turn may have started AND finished while checking questions or permissions.
+    const turns = await this.codex.turns(threadId, 3000);
+    if (!eligible() || !turns[0] || turns[0].id !== lastTurn || !streamFailure(turns[0]) || turns.some(turn => turn.status === 'inProgress'))
+      throw new InputCheckError('This interruption is no longer the latest failed turn.');
+    try {
+      // No await between the final check, durable reservation, and start. Never steer an active turn.
+      await this.awaitAssistant(threadId, inputId, null, () => this.codex.start(threadId, CONTINUE_INSTRUCTION),
+        binding.taskName ?? undefined, click);
+    } finally {
+      if (this.inputStages.get(inputId) !== 'checking') {
+        const reader = receipt.reader ? [[{ text: 'Text version', callback_data: `a:${receipt.reader}` }]] : [];
+        try {
+          await this.telegram.call('editMessageReplyMarkup', { chat_id: click.ownerId, message_id: click.messageId,
+            reply_markup: { inline_keyboard: reader } });
+        } catch { /* A stale button cannot reuse the consumed reservation. */ }
+      }
+    }
   }
 
   private async sendInput(binding: Binding, inputId: number, prompt: string | UserInput[], requireIdle = false,
     expected?: { signature: string; anchorTurnId: string | null }): Promise<boolean> {
-    const current = (): boolean => !this.closed && !this.closingSessions.has(binding.threadId) && !this.state.archivedSession(binding.threadId) && !this.state.resettingTopic(binding.topicId) &&
+    const attachment = this.attached.get(binding.threadId);
+    const current = (): boolean => !!attachment && this.attached.get(binding.threadId) === attachment &&
+      !this.connectingSessions.has(binding.threadId) && !this.state.topicOperation(binding.threadId) && this.allowed(binding.cwd, binding.threadId) &&
+      !this.closed && !this.closingSessions.has(binding.threadId) && !this.state.archivedSession(binding.threadId) && !this.state.resettingTopic(binding.topicId) &&
       this.state.binding(binding.threadId)?.topicId === binding.topicId && this.state.binding(binding.threadId)?.cwd === binding.cwd &&
       !this.config.ignoredThreadIds?.includes(binding.threadId);
-    if (!current()) throw new RpcError('This topic is switching conversations. Wait for completion; no instruction was sent.', false);
+    if (!current()) throw new InputCheckError('This topic is switching conversations. Wait for completion.');
     if (!requireIdle && this.mcpBlocksInput(binding)) return false;
     const thread = await this.codex.read(binding.threadId);
-    if (!this.allowed(string(thread.cwd), binding.threadId)) throw new RpcError('Native session moved outside configured roots.', false);
-    if (!current() || thread.cwd !== binding.cwd) throw new RpcError('Native session or topic changed. No instruction was sent.', false);
+    if (!this.allowed(string(thread.cwd), binding.threadId)) throw new InputCheckError('Native session moved outside configured roots.');
+    if (!current() || thread.id !== binding.threadId || thread.cwd !== binding.cwd || thread.parentThreadId || thread.ephemeral === true ||
+        thread.canAcceptDirectInput === false) throw new InputCheckError('Native session or topic changed.');
     const status = string(object(thread.status).type);
     if (status === 'active') {
       if (requireIdle) throw new RpcError('A new root turn has started. No replacement instruction was sent.', false);
       const turn = (await this.codex.turns(binding.threadId)).find(t => t.status === 'inProgress');
-      if (!current()) throw new RpcError('The topic changed. No instruction was sent.', false);
-      if (!string(turn?.id)) throw new RpcError('The active turn could not be identified safely. Check Codex before retrying.', false);
+      if (!current()) throw new InputCheckError('The topic changed.');
+      if (!string(turn?.id)) throw new InputCheckError('The active turn could not be identified safely. Check Codex before retrying.');
       if (this.mcpBlocksInput(binding)) return false;
       await this.awaitAssistant(binding.threadId, inputId, string(turn?.id), () => this.codex.steer(binding.threadId, string(turn?.id), prompt),
         taskTitle(array(turn?.items)) ?? taskTitle([{ type: 'userMessage', content: typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt }]));
@@ -1561,16 +1833,16 @@ export class Bridge {
       // Codex can retain the previous turn's failure status until the next user turn.
       const turns = await this.codex.turns(binding.threadId, 3000);
       if (turns[0]?.status !== 'failed' || !string(turns[0].id) || turns.some(turn => turn.status === 'inProgress')) {
-        throw new RpcError('Codex reports a session error and the previous turn could not be verified as failed.', false);
+        throw new InputCheckError('Codex reports a session error and the previous turn could not be verified as failed.');
       }
       const fresh = await this.codex.read(binding.threadId, 3000);
       if (!current() || !this.attached.has(binding.threadId) || this.state.topicOperation(binding.threadId) || fresh.id !== binding.threadId ||
           fresh.cwd !== binding.cwd || !this.allowed(binding.cwd, binding.threadId) || fresh.parentThreadId || fresh.ephemeral === true ||
           fresh.canAcceptDirectInput !== true || !['cli', 'vscode', 'appServer'].includes(string(fresh.source)) ||
           !['systemError', 'idle'].includes(string(object(fresh.status).type))) {
-        throw new RpcError('The session changed while checking the failed turn. Send again once the session is available.', false);
+        throw new InputCheckError('The session changed while checking the failed turn. Send again once the session is available.');
       }
-    } else if (status !== 'idle') throw new RpcError('This session is not ready. Open it in Codex before retrying.', false);
+    } else if (status !== 'idle') throw new InputCheckError('This session is not ready. Open it in Codex before retrying.');
 
     if (expected) {
       const turns = await this.codex.turns(binding.threadId);
@@ -1586,11 +1858,18 @@ export class Bridge {
         taskTitle([{ type: 'userMessage', content: typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt }]));
     return true;
   }
-  private async awaitAssistant(threadId: string, inputId: number, turnId: string | null, write: () => Promise<unknown>, task?: string): Promise<void> {
+  private async awaitAssistant(threadId: string, inputId: number, turnId: string | null, write: () => Promise<unknown>, task?: string, click?: StreamClick): Promise<void> {
     const binding = this.state.binding(threadId);
-    this.state.awaitReply(threadId, inputId, turnId);
+    const tracked = this.inputStages.get(inputId) === 'checking';
+    if (!this.state.reserveReply(threadId, inputId, turnId, tracked, click))
+      throw new InputCheckError('This continuation is no longer available.');
     try {
+      if (tracked) this.inputStages.set(inputId, 'dispatching');
       const result = object(await write());
+      if (tracked) {
+        this.inputStages.set(inputId, 'accepted');
+        this.state.finish(inputId, 'done');
+      }
       const acceptedTurn = string(object(result.turn).id) || string(result.turnId);
       if (acceptedTurn) this.state.replyTurn(threadId, inputId, acceptedTurn);
       const current = this.state.binding(threadId);
@@ -1600,10 +1879,14 @@ export class Bridge {
         this.state.rememberTask(threadId, knownTurn, task, current.taskTurnId === binding.taskTurnId || current.taskTurnId === knownTurn);
         this.widgets.refreshTask(this.state.turnBinding(current, knownTurn), knownTurn);
       }
-    } catch (error) { this.state.clearReply(threadId, inputId); throw error; }
+    } catch (error) {
+      if (this.inputStages.get(inputId) !== 'accepted') this.state.clearReply(threadId, inputId);
+      throw error;
+    }
   }
   private promptKey(prompt: Prompt): string { return prompt.approval?.deliveryKey ?? `prompt/${this.generation}/${prompt.token}/${prompt.index}`; }
   private async clearPrompt(prompt: Prompt, outcome = 'Request closed in Codex.'): Promise<void> {
+    delete prompt.waitingForSpace;
     this.prompts.delete(prompt.token);
     const key = this.promptKey(prompt);
     if (prompt.approval && this.state.approvalPending(prompt.approval.identity) && !this.state.ownsApprovalCard(key, prompt.token)) return;
@@ -1625,7 +1908,9 @@ export class Bridge {
   }
   private async editMcpCard(key: string, topicId: number, card: string, outcome: string): Promise<void> {
     try {
-      await this.screens.edit(key, topicId, outcome + '\n\n' + card.replace('\n\nWaiting for your decision.', ''),
+      // Only the last message of a multipart review owns the buttons. Never try to fit the whole review into its edit.
+      const summary = card.length > 3300 ? MCP_APPROVAL_TITLE : card.replace('\n\nWaiting for your decision.', '');
+      await this.screens.edit(key, topicId, outcome + '\n\n' + summary,
         { inline_keyboard: [] }, { kind: 'approval', title: MCP_APPROVAL_TITLE, widgets: false });
     } catch { /* The decision capability was already retired. */ }
     this.state.invalidateApprovalMarkup(key);
@@ -1653,10 +1938,18 @@ export class Bridge {
   }
   private approvalRecoveryNotice(prompt: Prompt): void {
     this.state.enqueue(`attention/approval-recovery/${prompt.approval!.deliveryKey}`, prompt.binding.topicId,
-      'Approval delivery was not confirmed. Use the button below or /approvals to show the pending approval again. This does not approve the command.',
+      'Approval delivery was not confirmed. Use the button below or /approvals to show the pending request again. No decision will be sent.',
       { inline_keyboard: [[{ text: 'Show approval again', callback_data: `ar:${prompt.approval!.deliveryKey.split('/').at(-1)}` }]] });
   }
   private async recoverApproval(prompt: Prompt): Promise<void> {
+    if (prompt.waitingForSpace) {
+      if (prompt.refreshing) return;
+      await this.retryApprovalAdmission(prompt);
+      if (prompt.waitingForSpace && this.pending(prompt)) this.state.enqueue(`attention/approval-queue/${this.promptKey(prompt)}`,
+        prompt.binding.topicId, 'The approval is waiting for space in the queue. The relay will retry while the request is open. No decision was sent.',
+        null, prompt.binding.cwd, prompt.binding.threadId);
+      return;
+    }
     if (!prompt.approval || !this.pending(prompt) || !await this.promptAllowed(prompt) ||
         this.prompts.get(prompt.token) !== prompt || !this.pending(prompt)) {
       this.notice(prompt.binding.topicId, 'This approval is closed or cannot currently be verified. No decision was submitted.'); return;
@@ -1672,6 +1965,9 @@ export class Bridge {
     this.prompts.set(token, { ...prompt, token, approval: { ...prompt.approval, deliveryKey: replacement.deliveryKey },
       approvalMarkup: prepared.markup, refreshing: false, refreshAfter: 0, refreshAttempts: 0 });
     if (replacement.messageId !== null) {
+      // Retire stale instructions as well as buttons, including an old /stop hint on a read-only card.
+      if (prompt.mcp) return this.editMcpCard(prompt.approval.deliveryKey, prompt.binding.topicId, MCP_APPROVAL_TITLE,
+        'This card has been replaced. Use /approvals to see current requests.');
       try { await this.telegram.call('editMessageReplyMarkup', { chat_id: this.config.ownerId, message_id: replacement.messageId, reply_markup: { inline_keyboard: [] } }); }
       catch { /* Old capability was retired atomically; an uneditable keyboard cannot submit a decision. */ }
     }
@@ -1685,7 +1981,7 @@ export class Bridge {
   }
   private async stillAllowed(binding: Binding, timeoutMs?: number): Promise<boolean> {
     const current = await this.codex.read(binding.threadId, timeoutMs);
-    if (this.allowed(string(current.cwd), binding.threadId)) return true;
+    if (this.allowed(string(current.cwd), binding.threadId)) return current.id === binding.threadId && current.cwd === binding.cwd;
     this.attached.delete(binding.threadId);
     this.notice(binding.topicId, 'This native session moved outside your selected projects. Relaying is paused; select that project locally to reconnect it.');
     return false;

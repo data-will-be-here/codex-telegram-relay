@@ -1,10 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, realpathSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { allowedSessionDirectory, privateDirectory, privateRead, readConfig } from './config.js';
+import { allowedSessionDirectory, privateDirectory, privateRead, readConfig, sessionDirectoryAccess, updateConfig, withConfigLock, type Config } from './config.js';
 import { withProjectHeader } from './format.js';
 import { TelegramError } from './telegram.js';
+import { type DeliveryLimit } from './delivery-limit.js';
 import { integer, object, displayName, type Binding, type Telegram } from './types.js';
 
 export const MAX_EXPORT_BYTES = 49_000_000;
@@ -16,7 +17,7 @@ type Kind = 'video' | 'document';
 interface Job extends Binding {
   id: string; fingerprint: string; ownerId: number; name: string; hash: string; size: number;
   kind: Kind; caption: string; status: Status; at: number; retryAt: number; attempts: number;
-  messageId: number | null; error: string | null;
+  messageId: number | null; error: string | null; exportGrant: string | null;
 }
 export interface FileReceipt {
   id: string; status: Status; name: string; bytes: number; sha256: string; session: string;
@@ -73,7 +74,24 @@ export class Files {
   private db: DatabaseSync;
   private generation: string | undefined;
   private ownerId: number | undefined;
+  private deliveryLimit: DeliveryLimit | undefined;
   private busy = false;
+  static setEnabled(home: string, enabled: boolean): Config {
+    const config = updateConfig(home, current => {
+      if (!enabled || !current.outgoingFiles) current.outgoingFileGrant = randomUUID();
+      current.outgoingFiles = enabled;
+    });
+    // The configuration is authoritative even if cleanup is interrupted or a concurrent enable wins.
+    if (existsSync(join(home, 'state.sqlite'))) {
+      try {
+        const files = new Files(home);
+        try { files.cleanup(true); } finally { files.close(); }
+      } catch {
+        throw new Error(`File export ${enabled ? 'enabled' : 'disabled'} and saved. File queue cleanup failed. Check the local queue before retrying.`);
+      }
+    }
+    return config;
+  }
   constructor(private readonly home: string) {
     for (const name of ['state.sqlite', 'state.sqlite-wal', 'state.sqlite-shm']) {
       const path = join(home, name);
@@ -92,12 +110,14 @@ export class Files {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (!this.db.prepare('PRAGMA table_info(file_jobs)').all().some(column => column.name === 'sessionName')) this.db.exec('ALTER TABLE file_jobs ADD COLUMN sessionName TEXT');
+      if (!this.db.prepare('PRAGMA table_info(file_jobs)').all().some(column => column.name === 'exportGrant')) this.db.exec('ALTER TABLE file_jobs ADD COLUMN exportGrant TEXT');
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   /** Only the singleton relay calls this after acquiring State's process lock. */
-  startWorker(ownerId: number): void {
+  startWorker(ownerId: number, deliveryLimit: DeliveryLimit): void {
     this.ownerId = ownerId;
+    this.deliveryLimit = deliveryLimit;
     this.generation = privateRead(join(this.home, 'relay.lock'));
     privateDirectory(join(this.home, 'outgoing'));
     this.db.exec('BEGIN IMMEDIATE');
@@ -106,7 +126,7 @@ export class Files {
       this.db.prepare('INSERT OR REPLACE INTO file_runtime VALUES(1,?,?)').run(this.generation, ownerId);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    this.cleanup();
+    this.cleanup(true);
   }
   close(): void {
     if (this.generation) this.db.prepare('DELETE FROM file_runtime WHERE generation=?').run(this.generation);
@@ -168,14 +188,17 @@ export class Files {
       const quota = this.db.prepare(`SELECT COUNT(*) AS count,COALESCE(SUM(size),0) AS bytes FROM file_jobs WHERE status IN ${ACTIVE}`).get()!;
       if (Number(quota.count) >= 16 || Number(quota.bytes) + bytes.length > CACHE_BYTES) throw new Error('File queue is full. Wait for pending uploads.');
       if (Number(this.db.prepare('SELECT COUNT(*) AS count FROM file_jobs').get()!.count) >= 10_000) throw new Error('File receipt capacity reached. Inspect the local queue.');
-      this.db.prepare(`INSERT INTO file_jobs(id,fingerprint,ownerId,threadId,topicId,cwd,title,lastTurn,name,hash,size,kind,caption,status,at,sessionName) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'preparing',?,?)`)
-        .run(id, fingerprint, config.ownerId, binding.threadId, binding.topicId, binding.cwd, binding.title, binding.lastTurn, name, hash, bytes.length, kind, caption, Date.now(), displayName(binding) ?? null);
+      const current = readConfig(this.home);
+      if (!current.outgoingFiles || current.ownerId !== config.ownerId || current.outgoingFileGrant !== config.outgoingFileGrant) throw new Error('Export revoked before queueing.');
+      this.db.prepare(`INSERT INTO file_jobs(id,fingerprint,ownerId,threadId,topicId,cwd,title,lastTurn,name,hash,size,kind,caption,status,at,sessionName,exportGrant) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'preparing',?,?,?)`)
+        .run(id, fingerprint, config.ownerId, binding.threadId, binding.topicId, binding.cwd, binding.title, binding.lastTurn, name, hash, bytes.length, kind, caption, Date.now(), displayName(binding) ?? null, config.outgoingFileGrant ?? null);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     try {
       const fd = openSync(this.snapshot(id), 'wx', 0o600);
       try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
-      this.db.prepare("UPDATE file_jobs SET status='pending' WHERE id=? AND status='preparing'").run(id);
+      const published = this.db.prepare("UPDATE file_jobs SET status='pending' WHERE id=? AND status='preparing'").run(id);
+      if (!published.changes) this.removeSnapshot(id);
     } catch {
       this.finish(id, 'rejected', 'Could not create private export snapshot.');
       throw new Error('Could not queue file. Check files status before retrying.');
@@ -183,35 +206,46 @@ export class Files {
     return receipt(this.job(id)!);
   }
   /** A separate consumer: awaiting a large upload never occupies the message sender. */
-  async flushOne(telegram: Telegram, authorize: (binding: Binding) => Promise<boolean>, signal: AbortSignal): Promise<boolean> {
+  async flushOne(telegram: Telegram, authorize: (binding: Binding) => Promise<boolean | 'unavailable'>, signal: AbortSignal): Promise<boolean> {
     if (this.busy || signal.aborted) return false;
-    if (!this.generation) throw new Error('Only the running relay file worker can upload.');
+    if (!this.generation || this.ownerId === undefined || !this.deliveryLimit) throw new Error('Only the running relay file worker can upload.');
     this.busy = true;
     try {
       this.cleanup();
+      if (this.deliveryLimit.uploadsPaused(this.ownerId)) return false;
       const job = this.db.prepare("SELECT * FROM file_jobs WHERE status='pending' AND retryAt<=? ORDER BY at LIMIT 1").get(Date.now()) as unknown as Job | undefined;
       if (!job) return false;
       let bytes: Buffer;
       try {
-        const allowed = (): boolean => {
+        const allowed = (session: boolean | 'unavailable' = true): boolean => {
           const config = readConfig(this.home);
           const binding = this.db.prepare('SELECT * FROM bindings WHERE threadId=?').get(job.threadId);
-          return config.outgoingFiles === true && this.ownerId === job.ownerId && config.ownerId === job.ownerId && !config.ignoredThreadIds?.includes(job.threadId) &&
-            allowedSessionDirectory(job.cwd, config, this.ownsScratch(job.cwd, job.threadId)) && binding?.topicId === job.topicId && binding.cwd === job.cwd;
+          const eligible = config.outgoingFiles === true && (config.outgoingFileGrant ?? null) === job.exportGrant &&
+            this.ownerId === job.ownerId && config.ownerId === job.ownerId && !config.ignoredThreadIds?.includes(job.threadId) &&
+            binding?.topicId === job.topicId && binding.cwd === job.cwd && job.at >= Date.now() - EXPIRES_MS;
+          const access = eligible ? sessionDirectoryAccess(job.cwd, config, this.ownsScratch(job.cwd, job.threadId)) : 'denied';
+          if (access === 'allowed' && session === true) return true;
+          if (access === 'unavailable' || (access === 'allowed' && session === 'unavailable')) {
+            this.db.prepare("UPDATE file_jobs SET retryAt=? WHERE id=? AND status='pending'").run(Date.now() + 5000, job.id);
+          } else this.finish(job.id, 'rejected', 'Export disabled, expired or session/destination is no longer eligible.');
+          return false;
         };
-        if (!allowed() || !await authorize(job) || !allowed()) { this.finish(job.id, 'rejected', 'Export disabled or session/destination is no longer eligible.'); return true; }
+        if (!allowed() || !allowed(await authorize(job))) return true;
+        // A message may have received flood control while Codex was verifying the session.
+        if (this.deliveryLimit.uploadsPaused(this.ownerId)) return false;
         bytes = bytesFrom(this.snapshot(job.id));
         if (bytes.length !== job.size || digest(bytes) !== job.hash) throw new Error('Private export snapshot changed.');
-        // Another process can revoke export while the snapshot is being read/hashed.
-        if (!allowed()) { this.finish(job.id, 'rejected', 'Export revoked before uploading.'); return true; }
         if (signal.aborted) return false;
         if (!telegram.upload) throw new Error('This Telegram adapter does not support uploads.');
+        // Serialize the last permission check and upload claim with local revocation. Never lock across the HTTP request.
+        const claimed = withConfigLock(this.home, () => allowed() && this.db.prepare(
+          "UPDATE file_jobs SET status='sending',attempts=attempts+1 WHERE id=? AND status='pending' AND exportGrant IS ?"
+        ).run(job.id, job.exportGrant).changes);
+        if (!claimed) return true;
       } catch {
         this.finish(job.id, 'rejected', 'Export validation failed or session is unavailable. No upload was started.');
         return true;
       }
-      const changed = this.db.prepare("UPDATE file_jobs SET status='sending',attempts=attempts+1 WHERE id=? AND status='pending'").run(job.id).changes;
-      if (!changed) return false;
       const formatted = withProjectHeader({ text: job.caption || job.name, entities: [] }, job.cwd, job.sessionName, this.ownsScratch(job.cwd, job.threadId) ? 'No project' : undefined);
       try {
         const result = object(await telegram.upload!(job.kind === 'video' ? 'sendVideo' : 'sendDocument', {
@@ -224,8 +258,11 @@ export class Files {
           this.finish(job.id, 'sent', null, messageId);
         }
       } catch (error) {
-        if (error instanceof TelegramError && error.status === 429 && job.attempts < 3) {
-          this.db.prepare("UPDATE file_jobs SET status='pending',retryAt=? WHERE id=?").run(Date.now() + Math.max(1, Math.min(error.retryAfter ?? 5, 3600)) * 1000, job.id);
+        const retryAt = error instanceof TelegramError && error.status === 429 ? this.deliveryLimit.defer(job.ownerId, error.retryAfter ?? 5) : undefined;
+        if (retryAt !== undefined && job.attempts < 3) {
+          this.db.prepare("UPDATE file_jobs SET status='pending',retryAt=? WHERE id=? AND status='sending'").run(retryAt, job.id);
+          // A definitive 429 can arrive after revocation skipped this then-in-flight request.
+          this.cleanup(true);
         } else if (error instanceof TelegramError && [400, 403, 413, 429].includes(error.status)) {
           this.finish(job.id, 'rejected', `Telegram rejected upload (${error.status}). No automatic retry.`);
         } else this.finish(job.id, 'uncertain', 'Upload outcome is unknown. Inspect Telegram before retrying; automatic replay is disabled.');
@@ -245,11 +282,17 @@ export class Files {
     } catch (failure) { this.db.exec('ROLLBACK'); throw failure; }
   }
   private removeSnapshot(id: string): void { try { unlinkSync(this.snapshot(id)); } catch { /* Bounded orphan cleanup retries later. */ } }
-  private cleanup(): void {
+  private cleanup(reconcileGrants = false): void {
     // Serialize the live inventory and orphan deletion with every producer reservation.
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare(`UPDATE file_jobs SET status='rejected',error='Export expired before sending.' WHERE status IN ('preparing','pending') AND at<?`).run(Date.now() - EXPIRES_MS);
+      if (reconcileGrants) {
+        const config = readConfig(this.home);
+        this.db.prepare(`UPDATE file_jobs SET status='rejected',error='Export permission revoked before sending.'
+          WHERE status IN ('preparing','pending') AND (?=0 OR ownerId<>? OR exportGrant IS NOT ?)`)
+          .run(Number(config.outgoingFiles === true), config.ownerId, config.outgoingFileGrant ?? null);
+      }
       this.cleanCache();
       // Keep ambiguous receipts until the owner has inspected them; successful receipts deduplicate for seven days.
       this.db.prepare("DELETE FROM file_jobs WHERE status IN ('sent','rejected') AND at<?").run(Date.now() - 7 * 86400_000);

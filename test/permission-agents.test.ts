@@ -32,6 +32,42 @@ async function setup() {
   return { ...f, children, open, press, edited, confirm };
 }
 
+for (const failure of ['default', 'catalog', 'edit'] as const) test(`an applied permission change stays confirmed when the ${failure} step fails`, async () => {
+  const f = await setup();
+  try {
+    const menu = await f.open();
+    const catalog = f.codex.permissionCatalog.bind(f.codex);
+    const call = f.telegram.call.bind(f.telegram);
+    if (failure === 'default') f.state.rememberSelection = () => { throw new Error('PRIVATE_LOCAL_ERROR'); };
+    if (failure === 'catalog') f.codex.permissionCatalog = async (...args) => {
+      if (f.codex.writes.length) throw new RpcError('PRIVATE_CATALOG_ERROR', false);
+      return catalog(...args);
+    };
+    if (failure === 'edit') f.telegram.call = async (method, params) => {
+      if (method === 'editMessageText') throw new Error('PRIVATE_EDIT_ERROR');
+      return call(method, params);
+    };
+    await f.press('Read Only', menu.reply_markup);
+    await f.press('Read Only', menu.reply_markup);
+    await f.drain();
+    const result = string(failure === 'edit' ? f.telegram.sent().at(-1)?.text : f.edited().text);
+    assert.match(result, /Read Only.*applied.*this session/iu);
+    assert.doesNotMatch(result, /rejected|could not be confirmed|PRIVATE_/iu);
+    if (failure === 'default') {
+      assert.match(result, /could not save.*\/new/iu);
+      assert.deepEqual(f.state.sessionDefaults(42), {});
+    } else {
+      assert.match(result, /saved.*\/new/iu);
+      assert.match(result, /could not refresh.*\/permissions/iu);
+      assert.equal(f.state.sessionDefaults(42).permissions?.permissions, ':read-only');
+    }
+    assert.equal(f.state.uncertainCount(), 0);
+    assert.equal(f.codex.writes.length, 1);
+    assert.equal(f.codex.writes[0]!.params.threadId, 'thread-a');
+    assert.equal(object(f.codex.permissionState('thread-a')!.activePermissionProfile).id, ':read-only');
+  } finally { f.close(); }
+});
+
 test('permissions show verified descendant settings; selecting a mode updates only the root and retains one replacement control', async () => {
   const f = await setup();
   try {

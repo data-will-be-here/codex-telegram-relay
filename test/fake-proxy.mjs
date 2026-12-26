@@ -10,6 +10,9 @@ const initializeResult = initializeArgument ? JSON.parse(initializeArgument.slic
   { userAgent: 'codex-tui/0.169.1 (test peer)', codexHome: 'PRIVATE_NATIVE_HOME', platformFamily: 'windows', platformOs: 'windows' };
 let discoveryThreads;
 let runtimeLoadedResult;
+const discovery = new URL(import.meta.url).searchParams.get('discovery');
+if (discovery === 'unavailable') runtimeLoadedResult = { data: ['PRIVATE_UNAVAILABLE', 'PRIVATE_AVAILABLE'] };
+if (discovery === 'overflow') runtimeLoadedResult = { data: Array.from({ length: 65 }, (_, i) => `PRIVATE_SESSION_${i}`) };
 let runtimeLoadedError = false;
 const waitingThreads = new Set(['empty']);
 const histories = new Map();
@@ -95,6 +98,9 @@ wss.on('connection', ws => ws.on('message', bytes => {
     ws.send(JSON.stringify({ id: message.id, error: { code: -32601, message: 'Read-only probe unavailable.' } })); return;
   }
   if (message.method === 'thread/read') result = { thread: { id: message.params.threadId, source: message.params.threadId === 'worker' ? { subAgent: {} } : message.params.threadId === 'a' ? 'cli' : 'vscode', cwd: process.cwd(), status: { type: 'idle' }, path: message.params.threadId === 'empty' ? null : '/synthetic/history', ephemeral: message.params.threadId === 'ephemeral' } };
+  if (message.method === 'thread/read' && discovery === 'unavailable' && message.params.threadId === 'PRIVATE_UNAVAILABLE') {
+    ws.send(JSON.stringify({ id: message.id, error: { code: -32600, message: 'PRIVATE_METADATA_ERROR' } })); return;
+  }
   if (message.method === 'thread/read' && discoveryThreads) result = { thread: discoveryThreads.find(thread => thread.id === message.params.threadId) };
   if (message.method === 'thread/read' && result.thread && modelSettings.has(message.params.threadId)) {
     const settings = modelSettings.get(message.params.threadId);

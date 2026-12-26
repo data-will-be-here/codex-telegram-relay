@@ -7,7 +7,7 @@ import { RpcError } from '../src/codex.js';
 import { State } from '../src/state.js';
 import { Outbox, TelegramError } from '../src/telegram.js';
 import { array, object, string, type RpcRequest } from '../src/types.js';
-import { fixture, click, message, messageBody, approvalBody, temporary, FakeCodex, FakeTelegram } from './helpers.js';
+import { fixture, click, message, messageBody, approvalBody, temporary, FakeCodex, FakeTelegram, seedQueue } from './helpers.js';
 
 const request: RpcRequest = { id: 'pending-approval', method: 'item/commandExecution/requestApproval', params: {
   threadId: 'thread-a', turnId: 'turn-a', itemId: 'command-a', command: 'echo waiting-for-owner', availableDecisions: ['accept', 'cancel'],
@@ -406,7 +406,7 @@ test('held approvals wait for queue admission after restart and resume when spac
   const f = await persistentFixture();
   try {
     await f.bridge.request(request); await f.reconnect(true);
-    for (let index = 0; index < 1000; index++) f.state.enqueue(`backlog/${index}`, 101, 'Synthetic queued message');
+    seedQueue(f.state, 1000, i => [`backlog/${i}`, 101, 'Synthetic queued message']);
     await f.bridge.request(request);
     for (let index = 0; index < 1000; index++) {
       const delivery = f.state.next()!;

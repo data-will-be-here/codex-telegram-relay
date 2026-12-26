@@ -759,7 +759,14 @@ test('selected scope accepts only owned scratch workspaces and refuses revoked r
     assert.equal(allowedSessionDirectory(created.cwd!, f.config, f.state.ownsScratch(created.cwd!)), true);
     delete f.config.newSessions!.scratchRoot;
     assert.equal(allowedSessionDirectory(created.cwd!, f.config, f.state.ownsScratch(created.cwd!)), false);
-    await assert.rejects(f.bridge.update(message(510, f.state.binding(created.threadId!)!.topicId, 'Do not send')));
+    const update = message(510, f.state.binding(created.threadId!)!.topicId, 'Do not send');
+    await f.bridge.update(update);
+    assert.equal(f.state.inputStatus(510), 'not_sent');
+    assert.equal(f.state.uncertainCount(), 0);
+    assert.equal(f.native.writes.length, 0);
+    f.config.newSessions!.scratchRoot = f.scratch;
+    await f.bridge.update(update);
+    assert.equal(f.state.inputStatus(510), 'not_sent');
     assert.equal(f.native.writes.length, 0);
   } finally { f.close(); }
 });

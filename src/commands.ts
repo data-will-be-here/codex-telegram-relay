@@ -4,7 +4,7 @@ const commands = [
   { command: 'help', args: '', en: 'Show available relay commands' },
   { command: 'status', args: '', en: 'Show connection, message mode and streaming status' },
   { command: 'limits', args: '', en: 'Show remaining Codex account limits and reset times' },
-  { command: 'sessions', args: '', en: 'List attached Codex sessions and their IDs' },
+  { command: 'sessions', args: '', en: 'Show saved topics, session IDs and connection status' },
   { command: 'close', args: '', en: 'Close an idle Codex session and keep its history' },
   { command: 'new', args: '[PATH]', en: 'Start a conversation or open a project folder' },
   { command: 'clear', args: '', en: 'Start fresh in this topic and keep history, model and permissions' },

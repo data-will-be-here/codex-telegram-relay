@@ -28,6 +28,9 @@ test('command menus use the owner chat and English descriptions in both default 
   for (const set of sets) {
     const items = array(set.params.commands).map(object);
     assert.deepEqual(items.map(c => c.command), expected);
+    const sessions = items.find(c => c.command === 'sessions');
+    assert.equal(sessions?.description, 'Show saved topics, session IDs and connection status');
+    assert.ok(commandHelp().includes('/sessions — ' + sessions.description));
     for (const item of items) {
       assert.match(string(item.command), /^[a-z0-9_]{1,32}$/u);
       assert.ok(Array.from(string(item.description)).length > 0 && Array.from(string(item.description)).length <= 256);

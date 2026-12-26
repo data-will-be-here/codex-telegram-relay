@@ -29,15 +29,19 @@ test('a later rich-format fallback never repeats an accepted prefix and keeps co
   } finally { f.close(); }
 });
 
-test('a rich rate-limit rejection retries the unaccepted part without switching format', async () => {
+test('a rich rate-limit rejection retries the unaccepted part without switching format', async t => {
   const f = await fixture(); let attempts = 0;
   try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
     const call = f.telegram.call.bind(f.telegram);
     f.telegram.call = async (method, params = {}) => {
       if (method === 'sendRichMessage' && ++attempts === 1) throw new TelegramError('Too Many Requests', 429, 0);
       return call(method, params);
     };
     f.state.enqueue('final/thread-a/rate-limit', 101, '# Report\n\nReady.');
+    await f.drain();
+    assert.equal(attempts, 1);
+    now += 1000;
     await f.drain();
     assert.equal(attempts, 2);
     assert.equal(f.telegram.calls.filter(c => c.method === 'sendRichMessage').length, 1);

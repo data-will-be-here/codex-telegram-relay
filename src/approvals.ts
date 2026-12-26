@@ -3,6 +3,7 @@ import { Lexer } from 'marked';
 import { posix, win32 } from 'node:path';
 import { array, object, string, type AgentOrigin, type Binding, type Json, type RpcRequest } from './types.js';
 import { formatMessages, projectHeader, withProjectHeader, type FormattedText } from './format.js';
+import { MCP_APPROVAL_TITLE } from './mcp-approval.js';
 
 const PREVIEW_NOTICE = '⚠️ Abbreviated preview. The button approves the complete command, including omitted code. The full text is available in Codex.\n\n';
 
@@ -25,9 +26,12 @@ export function approvalCardIdentity(identity: string, binding: Binding, card: s
 export function approvalParts(card: string, reference: string, cwd?: string | null, sessionName?: string | null, projectLabel?: string): FormattedText[] | undefined {
   const limit = 3500 - projectHeader(cwd, sessionName, projectLabel).length - 2;
   const preview = card.startsWith(PREVIEW_NOTICE);
-  if (formatMessages(card, true, limit).length <= 1) return undefined;
+  // An MCP prompt is server-supplied text. Markdown could conceal link targets or remove parts of a tool name.
+  const markdown = !card.startsWith(MCP_APPROVAL_TITLE + '\n');
+  const parts = formatMessages(card, markdown, limit);
+  if (parts.length <= 1) return markdown ? undefined : parts.map(part => withProjectHeader(part, cwd, sessionName, projectLabel));
   // Reserve space for a stable request reference and counters even for very large plans.
-  const chunks = formatMessages(card, true, limit - 200);
+  const chunks = formatMessages(card, markdown, limit - 200);
   return chunks.map((chunk, index) => {
     const prefix = `🔐 Approval ${reference.slice(0, 8)} · ${index + 1}/${chunks.length}\n\n` +
       (preview ? '⚠️ Preview: the button approves the complete command in Codex.\n\n' : '');

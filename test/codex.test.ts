@@ -329,8 +329,11 @@ test('native request IDs expire on resolved notification and cannot be reused', 
     await c.connect(process.execPath, [resolve('test/fake-proxy.mjs')]);
     const event = once(c, 'request'); await c.call('test/request', {}); await event;
     assert.equal(c.hasRequest('approval-1'), true);
+    assert.equal(c.hasThreadRequest('a'), true);
+    assert.equal(c.hasThreadRequest('b'), false);
     await c.call('test/resolved', {});
     assert.equal(c.hasRequest('approval-1'), false);
+    assert.equal(c.hasThreadRequest('a'), false);
     await assert.rejects(c.respond('approval-1', { decision: 'accept' }));
   } finally { c.close(); }
 });

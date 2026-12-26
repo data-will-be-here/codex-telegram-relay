@@ -2,14 +2,20 @@ import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { privateDirectory } from './config.js';
-import { object, string, type Binding, type Json, type MessageMode, type SessionDefaults } from './types.js';
+import { privateDirectory, type DirectoryAccess } from './config.js';
+import { displayName, object, string, type Binding, type Json, type MessageMode, type SessionDefaults } from './types.js';
 import { type ViewMode, type WidgetCard, type WidgetDelivery } from './widget-types.js';
 import { type FormattedText } from './format.js';
 import { type ScreenSpec } from './screen-types.js';
 import { type UpdateCache } from './updates.js';
+import { DeliveryLimit } from './delivery-limit.js';
+import { type StreamClick } from './stream-recovery.js';
 
 const MAX_ACTIVE_DELIVERIES = 1000;
+const MAX_PAUSED_DELIVERIES = 50;
+export class DeliveryQueueFullError extends Error {
+  constructor() { super('Delivery queue is full; check Telegram connectivity.'); }
+}
 const FILE_REVIEW_LIMIT = 1024 * 1024;
 export const FILE_TOO_LARGE = 'The proposed diff exceeds the 1 MiB review limit.';
 export function fileReviewError(changes: unknown[]): string | null {
@@ -19,6 +25,11 @@ export function fileReviewError(changes: unknown[]): string | null {
   return Buffer.byteLength(JSON.stringify(changes)) > FILE_REVIEW_LIMIT ? FILE_TOO_LARGE : null;
 }
 const OWNER_NOTICE_SQL = "(projectCwd IS NULL AND sourceThreadId IS NULL AND (key LIKE 'notice/%' OR key LIKE 'attention/status/%'))";
+// A durable result can bypass a full queue directly from deferred. Its blocked or
+// in-flight state must not convert it into another ordinary admission.
+const DURABLE_SQL = "(key LIKE 'final/%' OR key LIKE 'attention/%' OR key LIKE 'notice/final-pin/%')";
+const REQUEUE_SQL = `CASE WHEN ${DURABLE_SQL} THEN 'deferred' ELSE 'pending' END`;
+const OCCUPIED_SQL = `(status='pending' OR (status IN ('blocked','sending') AND NOT ${DURABLE_SQL}))`;
 const SETTLED_WIDGET_SQL = "(pinStatus<>'sending' AND everUncertain=0 AND (delivery IN ('retired','disabled') OR (delivery='new' AND json_extract(payload,'$.snapshot.finishedAt') IS NOT NULL) OR (delivery='active' AND json_extract(payload,'$.snapshot.finishedAt') IS NOT NULL AND sentRevision>=CAST(json_extract(payload,'$.revision') AS INTEGER))))";
 
 export interface RichDeliveryPart {
@@ -38,6 +49,14 @@ export interface Delivery {
   richPlan: RichDeliveryPart[] | null; nextPart: number; messageId: number | null;
 }
 export interface DeliveryContext { topicId: number | null; projectCwd: string | null; sourceThreadId: string | null; ownerNotice: boolean; }
+function deliveryContext(row: Record<string, unknown>): DeliveryContext {
+  return {
+    topicId: typeof row.topicId === 'number' ? row.topicId : null,
+    projectCwd: typeof row.projectCwd === 'string' ? row.projectCwd : null,
+    sourceThreadId: typeof row.sourceThreadId === 'string' ? row.sourceThreadId : null,
+    ownerNotice: row.ownerNotice === 1,
+  };
+}
 export interface TopicOperation {
   threadId: string; cwd: string; title: string; attempt: string;
   status: 'missing' | 'creating' | 'uncertain' | 'failed' | 'retry'; retryAt: number;
@@ -79,6 +98,8 @@ export interface AgentRestartJob {
 
 export class State {
   private db: DatabaseSync;
+  private deliveryAccess?: (context: DeliveryContext) => DirectoryAccess;
+  readonly deliveryLimit: DeliveryLimit;
   private databaseClosed = false;
   private lock: string;
   private lockValue: string;
@@ -104,10 +125,13 @@ export class State {
       const existingState = existsSync(path);
       if (existingState && (!lstatSync(path).isFile() || lstatSync(path).isSymbolicLink())) throw new Error('Invalid state database path.');
       this.db = new DatabaseSync(path);
+      this.deliveryLimit = new DeliveryLimit(this.db);
       chmodSync(path, 0o600);
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
         CREATE TABLE IF NOT EXISTS bindings(threadId TEXT PRIMARY KEY, topicId INTEGER NOT NULL UNIQUE, cwd TEXT NOT NULL, title TEXT NOT NULL, lastTurn TEXT);
         CREATE TABLE IF NOT EXISTS incoming(id INTEGER PRIMARY KEY, topicId INTEGER, status TEXT NOT NULL, at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS pending_finals(threadId TEXT NOT NULL, turnId TEXT NOT NULL, topicId INTEGER NOT NULL, cwd TEXT NOT NULL,
+          baseline TEXT, misses INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(threadId,turnId));
         CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, topicId INTEGER, text TEXT NOT NULL, markup TEXT, status TEXT NOT NULL DEFAULT 'pending', messageId INTEGER, at INTEGER NOT NULL, projectCwd TEXT);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS topic_rename_menus(token TEXT PRIMARY KEY, threadId TEXT NOT NULL, topicId INTEGER NOT NULL, cwd TEXT NOT NULL, deliveryKey TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0, messageId INTEGER);
@@ -117,6 +141,8 @@ export class State {
         CREATE TABLE IF NOT EXISTS question_progress(key TEXT PRIMARY KEY,signature TEXT NOT NULL,answers TEXT NOT NULL,at INTEGER NOT NULL);
         DELETE FROM settings WHERE key='topicTitleMode';
         CREATE TABLE IF NOT EXISTS replies(threadId TEXT PRIMARY KEY, inputId INTEGER NOT NULL, turnId TEXT);
+        CREATE TABLE IF NOT EXISTS stream_continuations(threadId TEXT PRIMARY KEY, turnId TEXT NOT NULL, topicId INTEGER NOT NULL,
+          cwd TEXT NOT NULL, ownerId INTEGER NOT NULL, token TEXT NOT NULL UNIQUE, deliveryKey TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS turn_tasks(threadId TEXT NOT NULL, turnId TEXT NOT NULL, label TEXT, at INTEGER NOT NULL, PRIMARY KEY(threadId,turnId));
         CREATE TABLE IF NOT EXISTS file_proposals(
           threadId TEXT NOT NULL, turnId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL,
@@ -143,6 +169,8 @@ export class State {
         UPDATE new_sessions SET status='uncertain' WHERE status='starting';
         UPDATE new_sessions SET status='failed' WHERE status='checking';
         UPDATE topic_operations SET status='uncertain' WHERE status='creating';
+        DELETE FROM replies WHERE inputId IN (SELECT id FROM incoming WHERE status='checking');
+        UPDATE incoming SET status='not_sent' WHERE status='checking';
         UPDATE incoming SET status='uncertain' WHERE status='dispatching';
         UPDATE turn_stops SET status='uncertain' WHERE status='requested';
         UPDATE outbox SET status='uncertain' WHERE status='sending';
@@ -157,6 +185,7 @@ export class State {
       if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'richPlan')) this.db.exec('ALTER TABLE outbox ADD COLUMN richPlan TEXT');
       if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'nextPart')) this.db.exec('ALTER TABLE outbox ADD COLUMN nextPart INTEGER NOT NULL DEFAULT 0');
       if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'retryAt')) this.db.exec('ALTER TABLE outbox ADD COLUMN retryAt INTEGER NOT NULL DEFAULT 0');
+      if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'parked')) this.db.exec('ALTER TABLE outbox ADD COLUMN parked INTEGER NOT NULL DEFAULT 0');
       // Repeating deletion of the same verified service message is safe, including after a crash.
       this.db.exec("UPDATE outbox SET status='pending' WHERE status='uncertain' AND key LIKE 'notice/widget-pin-cleanup/%' AND json_extract(richPlan,'$[0].method')='deleteMessage'");
       this.db.exec("UPDATE outbox SET status='pin-uncertain' WHERE status='uncertain' AND key LIKE 'notice/final-pin/%' AND json_extract(richPlan,'$[0].method')='pinChatMessage'");
@@ -186,8 +215,8 @@ export class State {
         this.db.exec('ALTER TABLE widget_cards ADD COLUMN pinRetryAt INTEGER NOT NULL DEFAULT 0');
       this.db.exec("UPDATE widget_cards SET pinStatus='uncertain' WHERE pinStatus='sending'");
       const interruptedWidgets = new Set(this.db.prepare("SELECT id FROM widget_cards WHERE delivery='sending' OR (? AND delivery='uncertain')").all(Number(legacyWidgets)).map(row => row.id));
-      // New installations start with Widgets; upgrades retain explicit or implicit Classic and legacy opt-ins.
-      this.db.prepare("INSERT OR IGNORE INTO settings(key,value) SELECT 'view',CASE WHEN ?=1 OR EXISTS(SELECT 1 FROM settings WHERE key LIKE 'view/%' AND value='widgets') THEN 'widgets' ELSE 'classic' END").run(Number(!existingState));
+      // Keep the saved global view. Without one, only a legacy per-session opt-in overrides Classic.
+      this.db.exec("INSERT OR IGNORE INTO settings(key,value) SELECT 'view',CASE WHEN EXISTS(SELECT 1 FROM settings WHERE key LIKE 'view/%' AND value='widgets') THEN 'widgets' ELSE 'classic' END");
       this.db.exec("DELETE FROM settings WHERE key LIKE 'view/%'");
       if (interruptedWidgets.size) this.setViewMode('classic');
       this.db.exec("UPDATE widget_cards SET delivery='uncertain',failure='restart-outcome-unknown' WHERE delivery='sending'; UPDATE widget_cards SET delivery='active' WHERE delivery='editing'; UPDATE widget_cards SET failure='legacy-outcome-unknown' WHERE delivery='uncertain' AND failure IS NULL");
@@ -203,7 +232,7 @@ export class State {
       for (const row of unsettledAnswers) {
         if (typeof row.messageId === 'number' && row.messageId > 0) {
           if (Number(row.nextPart) >= Number(row.parts)) this.delivered(Number(row.id), row.messageId);
-          else if (row.multipartSafe === 1) this.db.prepare("UPDATE outbox SET status='pending',retryAt=0 WHERE id=?").run(Number(row.id));
+          else if (row.multipartSafe === 1) this.db.prepare(`UPDATE outbox SET status=${REQUEUE_SQL},retryAt=0 WHERE id=?`).run(Number(row.id));
           else this.fallbackWidgetAnswer(Number(row.id));
         }
         else this.fallbackWidgetAnswer(Number(row.id));
@@ -384,7 +413,8 @@ export class State {
     return false;
   }
   sessionDeliveryBusy(threadId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM outbox WHERE sourceThreadId=? AND key NOT LIKE 'notice/final-pin/%' AND status IN ('pending','blocked','deferred','held','sending') LIMIT 1").get(threadId) ||
+    return !!this.db.prepare("SELECT 1 FROM pending_finals WHERE threadId=? LIMIT 1").get(threadId) ||
+      !!this.db.prepare("SELECT 1 FROM outbox WHERE sourceThreadId=? AND key NOT LIKE 'notice/final-pin/%' AND status IN ('pending','blocked','deferred','held','sending') LIMIT 1").get(threadId) ||
       !!this.db.prepare("SELECT 1 FROM widget_cards WHERE threadId=? AND delivery IN ('sending','editing') LIMIT 1").get(threadId) ||
       !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_jobs'").get() &&
       !!this.db.prepare("SELECT 1 FROM file_jobs WHERE threadId=? AND status IN ('preparing','pending','sending') LIMIT 1").get(threadId);
@@ -449,7 +479,7 @@ export class State {
     this.db.prepare('UPDATE topic_operations SET status=?,retryAt=?,error=? WHERE threadId=? AND attempt=?').run(status, retryAt, error, threadId, attempt);
   }
   retryTopic(threadId: string): void {
-    this.db.prepare("UPDATE topic_operations SET status='missing',retryAt=0 WHERE threadId=? AND status!='creating'").run(threadId);
+    this.db.prepare("UPDATE topic_operations SET status='missing',retryAt=0 WHERE threadId=? AND status!='creating' AND retryAt<=?").run(threadId, Date.now());
   }
   missingTopic(binding: Binding): void {
     this.db.exec('BEGIN IMMEDIATE');
@@ -463,10 +493,18 @@ export class State {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const previous = this.binding(threadId);
+      if (previous && (previous.topicId !== topicId || previous.cwd !== cwd)) this.revokeContinuation(threadId);
       this.db.prepare('INSERT INTO bindings(threadId,topicId,cwd,title) VALUES(?,?,?,?) ON CONFLICT(threadId) DO UPDATE SET topicId=excluded.topicId,cwd=excluded.cwd,title=excluded.title,titlePending=0').run(threadId, topicId, cwd, title);
+      if (previous && previous.cwd !== cwd) this.retireFinals(threadId, previous.cwd);
       if (previous && previous.topicId !== topicId) {
+        this.db.prepare('UPDATE pending_finals SET topicId=? WHERE threadId=? AND topicId=? AND cwd=?').run(topicId, threadId, previous.topicId, cwd);
         this.db.prepare("UPDATE outbox SET status='cancelled' WHERE topicId=? AND key LIKE 'prompt/%' AND status IN ('pending','blocked','held')").run(previous.topicId);
-        this.db.prepare("UPDATE outbox SET topicId=?,status=CASE WHEN key LIKE 'final/%' THEN 'deferred' ELSE 'pending' END WHERE topicId=? AND status IN ('pending','blocked','deferred')").run(topicId, previous.topicId);
+        this.db.prepare(`UPDATE outbox SET topicId=?,status=${REQUEUE_SQL},parked=CASE WHEN ${DURABLE_SQL} THEN 0 ELSE parked END
+          WHERE topicId=? AND status IN ('pending','blocked','deferred')`).run(topicId, previous.topicId);
+      } else if (previous?.cwd === cwd && this.topicOperation(threadId)) {
+        // The owner can confirm the original topic during recovery.
+        this.db.prepare(`UPDATE outbox SET status=${REQUEUE_SQL},parked=CASE WHEN ${DURABLE_SQL} THEN 0 ELSE parked END
+          WHERE topicId=? AND status='blocked'`).run(topicId);
       }
       this.db.prepare('DELETE FROM topic_operations WHERE threadId=?').run(threadId);
       this.db.exec('COMMIT');
@@ -478,6 +516,65 @@ export class State {
     this.db.prepare('UPDATE bindings SET lastTurn=? WHERE threadId=? AND lastTurn IS ?').run(turnId, threadId, expected);
   }
   deliveryExists(key: string): boolean { return !!this.db.prepare('SELECT 1 FROM outbox WHERE key=? UNION ALL SELECT 1 FROM widget_answers WHERE deliveryKey=? LIMIT 1').get(key, key); }
+  // Persist only the identity before the first fallible native read. A later lastTurn must not hide this result.
+  expectFinal(binding: Binding, turnId: string): string | null | undefined {
+    if (this.deliveryExists(`final/${binding.threadId}/${turnId}`)) return;
+    const inserted = this.db.prepare('INSERT OR IGNORE INTO pending_finals(threadId,turnId,topicId,cwd,baseline) VALUES(?,?,?,?,?)')
+      .run(binding.threadId, turnId, binding.topicId, binding.cwd, binding.lastTurn);
+    if (inserted.changes) return;
+    // A replay must compare against the original cursor, even after a later turn has succeeded.
+    return this.db.prepare('SELECT baseline FROM pending_finals WHERE threadId=? AND turnId=?')
+      .get(binding.threadId, turnId)?.baseline as string | null;
+  }
+  retireDeniedFinals(denied: (threadId: string, cwd: string) => boolean): void {
+    for (const row of this.db.prepare('SELECT DISTINCT threadId,cwd FROM pending_finals').all()) {
+      const threadId = string(row.threadId), cwd = string(row.cwd);
+      if (!denied(threadId, cwd)) continue;
+      this.db.exec('BEGIN IMMEDIATE');
+      try { this.retireFinals(threadId, cwd); this.db.exec('COMMIT'); }
+      catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    }
+  }
+  pendingFinals(binding: Binding): string[] {
+    return this.db.prepare('SELECT turnId FROM pending_finals WHERE threadId=? AND topicId=? AND cwd=? ORDER BY rowid')
+      .all(binding.threadId, binding.topicId, binding.cwd).map(row => string(row.turnId));
+  }
+  commitFinal(binding: Binding, turnId: string, text: string, previous: string | null | undefined,
+    widget?: { token: string; parts: RichDeliveryPart[] }, continueOwner?: number): void {
+    const key = `final/${binding.threadId}/${turnId}`;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.deliveryExists(key)) {
+        if (!widget || !this.enqueueWidgetAnswer(key, binding, text, widget.token, widget.parts))
+          this.enqueue(key, binding.topicId, text, null, binding.cwd, binding.threadId, displayName(binding));
+        if (previous !== undefined) this.baselineIfCurrent(binding.threadId, turnId, previous);
+        if (this.binding(binding.threadId)?.lastTurn === turnId) {
+          this.revokeContinuation(binding.threadId);
+          if (continueOwner !== undefined && !this.turnStop(binding.threadId, turnId)) {
+            this.db.prepare('INSERT INTO stream_continuations(threadId,turnId,topicId,cwd,ownerId,token,deliveryKey) VALUES(?,?,?,?,?,?,?)')
+              .run(binding.threadId, turnId, binding.topicId, binding.cwd, continueOwner, randomUUID(), key);
+          }
+        }
+      }
+      this.db.prepare('DELETE FROM pending_finals WHERE threadId=? AND turnId=?').run(binding.threadId, turnId);
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  reportFinalGap(binding: Binding, turnId: string, text: string, fullWindow: boolean): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // Allow short snapshots to catch up. Failed reads never count towards the limit.
+      const row = this.db.prepare('UPDATE pending_finals SET misses=misses+1 WHERE threadId=? AND turnId=? AND topicId=? AND cwd=? RETURNING misses')
+        .get(binding.threadId, turnId, binding.topicId, binding.cwd);
+      const report = !!row && (fullWindow || Number(row.misses) >= 3);
+      if (report) {
+        this.retireFinals(binding.threadId, binding.cwd, turnId);
+        this.enqueue(`attention/final-gap/${binding.threadId}/${turnId}`, binding.topicId, text, null, binding.cwd, binding.threadId);
+      }
+      this.db.exec('COMMIT');
+      return report;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
   enqueueScreen(key: string, topicId: number | null, text: string, markup: Json | null, parts: RichDeliveryPart[], ownerNotice = false): void {
     if (this.deliveryExists(key)) return;
     this.db.exec('BEGIN IMMEDIATE');
@@ -512,13 +609,13 @@ export class State {
   enqueueWidgetAnswer(key: string, binding: Binding, text: string, token: string, part: RichDeliveryPart | RichDeliveryPart[]): boolean {
     if (this.deliveryExists(key)) return true;
     if (Number(this.db.prepare('SELECT count(*) AS n FROM widget_answers').get()?.n ?? 0) >= 10_000) return false;
-    this.db.exec('BEGIN IMMEDIATE');
+    this.db.exec('SAVEPOINT widget_answer');
     try {
       this.enqueue(key, binding.topicId, text, null, binding.cwd, binding.threadId, binding.taskName || binding.sessionName);
       this.db.prepare('INSERT INTO widget_answers(deliveryKey,token,binding,text,multipartSafe) VALUES(?,?,?,?,1)').run(key, token, JSON.stringify(binding), text);
       this.db.prepare('UPDATE outbox SET text=?,richPlan=? WHERE key=?').run(text, JSON.stringify(Array.isArray(part) ? part : [part]), key);
-      this.db.exec('COMMIT'); return true;
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      this.db.exec('RELEASE widget_answer'); return true;
+    } catch (error) { this.db.exec('ROLLBACK TO widget_answer; RELEASE widget_answer'); throw error; }
   }
   widgetAnswer(token: string): { binding: Binding; text: string; messageId: number | null } | undefined {
     const row = this.db.prepare(`SELECT a.binding,a.text,COALESCE(a.messageId,CASE WHEN o.nextPart>=json_array_length(o.richPlan) THEN o.messageId END) AS receipt
@@ -526,7 +623,9 @@ export class State {
     return row ? { binding: JSON.parse(string(row.binding)) as Binding, text: string(row.text), messageId: typeof row.receipt === 'number' ? row.receipt : null } : undefined;
   }
   isWidgetAnswer(key: string): boolean { return !!this.db.prepare('SELECT 1 FROM widget_answers WHERE deliveryKey=?').get(key); }
-  retryDelivery(id: number, retryAt: number): void { this.db.prepare("UPDATE outbox SET status='pending',retryAt=? WHERE id=? AND status='sending'").run(retryAt, id); }
+  retryDelivery(id: number, retryAt: number): void {
+    this.db.prepare(`UPDATE outbox SET status=${REQUEUE_SQL},retryAt=? WHERE id=? AND status='sending'`).run(retryAt, id);
+  }
   fallbackWidgetAnswer(id: number): void {
     const row = this.db.prepare(`SELECT o.key,o.topicId,o.projectCwd,o.sourceThreadId,a.text,a.fallbackQueued
       FROM outbox o JOIN widget_answers a ON a.deliveryKey=o.key WHERE o.id=?`).get(id);
@@ -539,6 +638,8 @@ export class State {
         `The result card could not be confirmed. Full reply:\n\n${string(row.text)}`, null, typeof row.projectCwd === 'string' ? row.projectCwd : undefined,
         typeof row.sourceThreadId === 'string' ? row.sourceThreadId : undefined);
       this.db.prepare('UPDATE widget_answers SET fallbackQueued=1 WHERE deliveryKey=?').run(row.key as string);
+      this.db.prepare('UPDATE stream_continuations SET deliveryKey=? WHERE deliveryKey=?')
+        .run(`attention/final-widget-fallback/${string(row.key)}`, string(row.key));
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
@@ -603,7 +704,26 @@ export class State {
   closeTopicRenameMenus(topicId: number): void {
     this.db.prepare('UPDATE topic_rename_menus SET closed=1 WHERE topicId=?').run(topicId);
   }
-  sessionDirectory(threadId: string, cwd: string): void { this.db.prepare('UPDATE bindings SET cwd=? WHERE threadId=? AND cwd!=?').run(cwd, threadId, cwd); }
+  private retireFinals(threadId: string, cwd: string, turnId: string | null = null): void {
+    // Preserve deduplication if either a history read or a late event repeats a retired result.
+    const removed = this.db.prepare(`DELETE FROM pending_finals WHERE threadId=? AND cwd=? AND (? IS NULL OR turnId=?)
+      RETURNING turnId,topicId`).all(threadId, cwd, turnId, turnId);
+    for (const row of removed) {
+      this.db.prepare(`INSERT OR IGNORE INTO outbox(key,topicId,text,status,at,projectCwd,sourceThreadId)
+        VALUES(?,?,'','cancelled',?,?,?)`).run(`final/${threadId}/${row.turnId}`, row.topicId!, Date.now(), cwd, threadId);
+      this.db.prepare('DELETE FROM replies WHERE threadId=? AND turnId=?').run(threadId, row.turnId!);
+    }
+  }
+  sessionDirectory(threadId: string, cwd: string): void {
+    const previous = this.db.prepare('SELECT cwd FROM bindings WHERE threadId=? AND cwd<>?').get(threadId, cwd);
+    if (!previous) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('UPDATE bindings SET cwd=? WHERE threadId=?').run(cwd, threadId);
+      this.retireFinals(threadId, string(previous.cwd));
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
   sessionName(threadId: string, name: string): void {
     const label = Array.from(name.replace(/[\x00-\x1f\x7f]/gu, ' ').replace(/\s+/gu, ' ').trim()).slice(0, 80).join('') || threadId.slice(0, 8);
     this.db.prepare('UPDATE bindings SET sessionName=? WHERE threadId=?').run(label, threadId);
@@ -621,11 +741,19 @@ export class State {
     const value = this.db.prepare("SELECT value FROM settings WHERE key='offset'").get()?.value;
     return value === undefined ? undefined : Number(value);
   }
-  admit(id: number, topicId: number | null): boolean {
-    const result = this.db.prepare("INSERT OR IGNORE INTO incoming VALUES(?,?,'dispatching',?)").run(id, topicId, Date.now());
+  admit(id: number, topicId: number | null, checking = false): boolean {
+    const result = this.db.prepare('INSERT OR IGNORE INTO incoming VALUES(?,?,?,?)').run(id, topicId, checking ? 'checking' : 'dispatching', Date.now());
     return Number(result.changes) > 0;
   }
-  finish(id: number, status: 'done' | 'uncertain' | 'rejected'): void { this.db.prepare('UPDATE incoming SET status=? WHERE id=?').run(status, id); }
+  inputStatus(id: number): string | undefined {
+    const status = this.db.prepare('SELECT status FROM incoming WHERE id=?').get(id)?.status;
+    return typeof status === 'string' ? status : undefined;
+  }
+  beginInputWrite(id: number): void {
+    if (!this.db.prepare("UPDATE incoming SET status='dispatching' WHERE id=? AND status='checking'").run(id).changes)
+      throw new Error('Input is no longer awaiting dispatch.');
+  }
+  finish(id: number, status: 'done' | 'not_sent' | 'uncertain' | 'rejected'): void { this.db.prepare('UPDATE incoming SET status=? WHERE id=?').run(status, id); }
   inputReceivedAt(id: number): number | undefined {
     const at = this.db.prepare('SELECT at FROM incoming WHERE id=?').get(id)?.at;
     return typeof at === 'number' ? at : undefined;
@@ -635,6 +763,37 @@ export class State {
   }
   awaitReply(threadId: string, inputId: number, turnId: string | null): void {
     this.db.prepare('INSERT INTO replies VALUES(?,?,?) ON CONFLICT(threadId) DO UPDATE SET inputId=excluded.inputId,turnId=excluded.turnId').run(threadId, inputId, turnId);
+  }
+  revokeContinuation(threadId: string): void {
+    this.db.prepare('DELETE FROM stream_continuations WHERE threadId=?').run(threadId);
+  }
+  continuation(click: StreamClick): { reader: string | null } | undefined {
+    const { binding, token, ownerId, messageId } = click;
+    if (messageId < 1 || !binding.lastTurn) return;
+    return this.db.prepare(`SELECT w.token AS reader FROM stream_continuations c
+      JOIN bindings b ON b.threadId=c.threadId AND b.topicId=c.topicId AND b.cwd=c.cwd AND b.lastTurn=c.turnId
+      JOIN outbox o ON o.key=c.deliveryKey AND o.sourceThreadId=c.threadId AND o.topicId=c.topicId AND o.projectCwd=c.cwd
+      LEFT JOIN widget_answers w ON w.deliveryKey=c.deliveryKey
+      WHERE c.token=? AND c.ownerId=? AND c.threadId=? AND c.turnId=? AND c.topicId=? AND c.cwd=?
+        AND o.status='sent' AND o.messageId=? AND NOT EXISTS (SELECT 1 FROM replies WHERE threadId=c.threadId)
+        AND NOT EXISTS (SELECT 1 FROM turn_stops WHERE threadId=c.threadId AND turnId=c.turnId)
+        AND NOT EXISTS (SELECT 1 FROM agent_restarts WHERE threadId=c.threadId AND status IN ('queued','waiting','dispatching','uncertain'))`)
+      .get(token, ownerId, binding.threadId, binding.lastTurn, binding.topicId, binding.cwd, messageId) as { reader: string | null } | undefined;
+  }
+  reserveReply(threadId: string, inputId: number, turnId: string | null, tracked: boolean, click?: StreamClick): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (click && (!tracked || turnId !== null || threadId !== click.binding.threadId || !this.continuation(click))) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      // An ordinary new instruction also supersedes the button, but only once it can be dispatched.
+      if (tracked) this.beginInputWrite(inputId);
+      if (turnId === null) this.revokeContinuation(threadId);
+      this.awaitReply(threadId, inputId, turnId);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   reply(threadId: string): { inputId: number; turnId: string | null } | undefined {
     return this.db.prepare('SELECT inputId,turnId FROM replies WHERE threadId=?').get(threadId) as { inputId: number; turnId: string | null } | undefined;
@@ -673,6 +832,43 @@ export class State {
     this.enqueue(key, null, text, markup);
     this.db.prepare("UPDATE outbox SET topicId=? WHERE key=? AND projectCwd IS NULL AND sourceThreadId IS NULL AND status IN ('pending','deferred')").run(topicId, key);
   }
+  /** Outbox supplies the same route checks used immediately before sending. */
+  setDeliveryAccess(check: (context: DeliveryContext) => DirectoryAccess): void {
+    this.deliveryAccess = check;
+  }
+
+  // Keep the original status, order, partial receipts and retry deadlines while lending a slot.
+  // Re-evaluate the whole excess on each admission: a recovered route no longer lends capacity.
+  private admitDelivery(context: DeliveryContext, write: () => void): void {
+    const total = Number(this.db.prepare(`SELECT count(*) AS n FROM outbox WHERE ${OCCUPIED_SQL}`).get()!.n);
+    if (total < MAX_ACTIVE_DELIVERIES) { write(); return; }
+    const needed = total + 1 - MAX_ACTIVE_DELIVERIES;
+    if (needed > MAX_PAUSED_DELIVERIES || !this.deliveryAccess || this.deliveryAccess(context) !== 'allowed' ||
+        (context.topicId !== null && context.sourceThreadId && this.topicOperation(context.sourceThreadId))) throw new DeliveryQueueFullError();
+    const park: number[] = [];
+    const checked = new Map<string, DirectoryAccess>();
+    const candidates = this.db.prepare(`SELECT id,topicId,projectCwd,sourceThreadId,status FROM outbox
+      WHERE status IN ('pending','blocked') AND ${OCCUPIED_SQL} AND NOT ${OWNER_NOTICE_SQL} ORDER BY id DESC`);
+    for (const row of candidates.iterate()) {
+      const candidate = deliveryContext(row);
+      const key = JSON.stringify(candidate);
+      let access = checked.get(key);
+      if (!access) {
+        access = this.deliveryAccess(candidate);
+        checked.set(key, access);
+      }
+      if (access === 'unavailable' || (row.status === 'blocked' && access === 'allowed')) park.push(Number(row.id));
+      if (park.length === needed) break;
+    }
+    if (park.length < needed) throw new DeliveryQueueFullError();
+    this.db.exec('SAVEPOINT queue_reserve');
+    try {
+      this.db.prepare(`WITH reserve AS MATERIALIZED (SELECT value FROM json_each(?))
+        UPDATE outbox SET parked=id IN reserve WHERE ${OCCUPIED_SQL} AND parked<>(id IN reserve)`).run(JSON.stringify(park));
+      write();
+      this.db.exec('RELEASE queue_reserve');
+    } catch (error) { this.db.exec('ROLLBACK TO queue_reserve; RELEASE queue_reserve'); throw error; }
+  }
   enqueue(key: string, topicId: number | null, text: string, markup: Json | null = null, projectCwd?: string, sourceThreadId?: string, label?: string | null): void {
     // A duplicate remains a no-op even while admission is full or after an uncertain send.
     if (this.deliveryExists(key)) return;
@@ -680,13 +876,16 @@ export class State {
     const cachedAnswer = /^(?:attention\/widget-answer|attention\/final-widget-fallback)\//u.test(key);
     if (!approval && !cachedAnswer && text.length > 40_000) text = text.slice(0, 39_900) + '\n[Message shortened. See the terminal for the full answer.]';
     const durable = key.startsWith('final/') || key.startsWith('attention/');
-    if (!durable && Number(this.db.prepare("SELECT count(*) AS n FROM outbox WHERE status IN ('pending','blocked')").get()?.n ?? 0) >= MAX_ACTIVE_DELIVERIES) throw new Error('Delivery queue is full; check Telegram connectivity.');
     const binding = topicId === null ? undefined : this.topic(topicId);
     const blocked = binding && this.topicOperation(binding.threadId);
     // Final answers are durable before queue admission and remain outside the active-work cap.
     const status = blocked ? key.startsWith('prompt/') ? 'cancelled' : 'blocked' : durable ? 'deferred' : 'pending';
     const sessionName = label ?? binding?.taskName ?? binding?.sessionName ?? (sourceThreadId ? this.binding(sourceThreadId)?.sessionName : null) ?? null;
-    this.db.prepare('INSERT OR IGNORE INTO outbox(key,topicId,text,markup,at,status,projectCwd,sourceThreadId,sessionName) VALUES(?,?,?,?,?,?,?,?,?)').run(key, topicId, text, markup === null ? null : JSON.stringify(markup), Date.now(), status, projectCwd ?? binding?.cwd ?? null, sourceThreadId ?? binding?.threadId ?? null, sessionName);
+    const cwd = projectCwd ?? binding?.cwd ?? null, thread = sourceThreadId ?? binding?.threadId ?? null;
+    const insert = () => this.db.prepare('INSERT OR IGNORE INTO outbox(key,topicId,text,markup,at,status,projectCwd,sourceThreadId,sessionName) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(key, topicId, text, markup === null ? null : JSON.stringify(markup), Date.now(), status, cwd, thread, sessionName);
+    if (durable || status === 'cancelled') insert();
+    else this.admitDelivery({ topicId, projectCwd: cwd, sourceThreadId: thread, ownerNotice: !cwd && !thread && key.startsWith('notice/') }, insert);
   }
   // Only a live native request can claim a proposal. Persist no transport credentials or decision tokens here.
   saveFileProposal(thread: string, turn: string, item: string, changes: unknown[], identity?: string, patch = false): boolean {
@@ -783,35 +982,74 @@ export class State {
     this.db.exec("UPDATE outbox SET status='cancelled' WHERE status IN ('pending','held','sending') AND key IN (SELECT c.deliveryKey FROM approval_cards c JOIN approval_requests r ON r.identity=c.requestIdentity WHERE r.status='resolved')");
   }
   approvalMarkup(key: string, markup: Json, ownerToken: string): boolean {
-    return Number(this.db.prepare(`UPDATE outbox SET markup=?,status=CASE WHEN status='held' THEN 'pending' ELSE status END
-      WHERE key=? AND key IN (SELECT deliveryKey FROM approval_cards WHERE ownerToken=?) AND status IN ('pending','held','sent')
-      AND (status!='held' OR (SELECT count(*) FROM outbox WHERE status IN ('pending','blocked'))<${MAX_ACTIVE_DELIVERIES})`)
-      .run(JSON.stringify(markup), key, ownerToken).changes) > 0;
+    const held = this.db.prepare(`SELECT topicId,projectCwd,sourceThreadId FROM outbox WHERE key=? AND status='held'
+      AND key IN (SELECT deliveryKey FROM approval_cards WHERE ownerToken=?)`).get(key, ownerToken);
+    let updated = false;
+    const write = () => {
+      updated = Number(this.db.prepare(`UPDATE outbox SET markup=?,parked=CASE WHEN status='held' THEN 0 ELSE parked END,
+        status=CASE WHEN status='held' THEN 'pending' ELSE status END
+        WHERE key=? AND key IN (SELECT deliveryKey FROM approval_cards WHERE ownerToken=?) AND status IN ('pending','held','sent')`)
+        .run(JSON.stringify(markup), key, ownerToken).changes) > 0;
+    };
+    if (!held) write();
+    else {
+      try { this.admitDelivery(deliveryContext(held), write); }
+      catch (error) { if (!(error instanceof DeliveryQueueFullError)) throw error; }
+    }
+    return updated;
   }
-  next(): Delivery | undefined {
-    this.db.exec(`UPDATE outbox SET status='pending' WHERE id IN (
-      SELECT id FROM outbox WHERE status='deferred' ORDER BY CASE WHEN key LIKE 'attention/%' THEN 0 ELSE 1 END,id
-      LIMIT MAX(0,${MAX_ACTIVE_DELIVERIES}-(SELECT count(*) FROM outbox WHERE status='pending'))
-    )`);
-    const row = this.db.prepare(`SELECT *,${OWNER_NOTICE_SQL} AS ownerNotice FROM outbox WHERE status='pending' AND retryAt<=? ORDER BY CASE WHEN key LIKE 'attention/%' OR key LIKE 'prompt/%' THEN 0 WHEN key LIKE 'notice/final-pin/%' THEN 2 ELSE 1 END,id LIMIT 1`).get(Date.now());
+  next(paused: readonly DeliveryContext[] = []): Delivery | undefined {
+    // A disconnected volume can occupy the entire active queue. While it is offline,
+    // select the next reachable item directly, including deferred finals, without
+    // changing paused rows or their retry deadlines.
+    if (!paused.length) this.db.prepare(`UPDATE outbox SET status='pending',parked=0 WHERE id IN (
+      SELECT id FROM outbox WHERE status='deferred' AND retryAt<=? ORDER BY CASE WHEN key LIKE 'attention/%' THEN 0 ELSE 1 END,id
+      LIMIT MAX(0,${MAX_ACTIVE_DELIVERIES}-(SELECT count(*) FROM outbox WHERE ${OCCUPIED_SQL}))
+    )`).run(Date.now());
+    const reachable = `(${OWNER_NOTICE_SQL} OR NOT EXISTS (
+      SELECT 1 FROM json_each(?) p WHERE p.value->>'topicId' IS outbox.topicId AND p.value->>'projectCwd' IS outbox.projectCwd
+        AND p.value->>'sourceThreadId' IS outbox.sourceThreadId
+    ))`;
+    const excluded = JSON.stringify(paused);
+    if (this.db.prepare("SELECT 1 FROM outbox WHERE parked=1 AND status IN ('pending','blocked') LIMIT 1").get()) {
+      // Reassign only the excess after a remount or restart. Unreachable work yields first.
+      this.db.prepare(`WITH overflow AS MATERIALIZED (
+        SELECT id FROM outbox WHERE status IN ('pending','blocked') AND ${OCCUPIED_SQL}
+        ORDER BY CASE WHEN status='blocked' OR NOT ${reachable} THEN 0 WHEN retryAt>? THEN 1
+          WHEN key LIKE 'attention/%' OR key LIKE 'prompt/%' THEN 3 ELSE 2 END,id DESC
+        LIMIT MAX(0,(SELECT count(*) FROM outbox WHERE ${OCCUPIED_SQL})-${MAX_ACTIVE_DELIVERIES})
+      ) UPDATE outbox SET parked=id IN overflow WHERE status IN ('pending','blocked') AND parked<>(id IN overflow)`)
+        .run(excluded, Date.now());
+    }
+    const available = `status IN ('pending','deferred')${paused.length ? ' AND ' + reachable : ''}`;
+    const row = this.db.prepare(`SELECT *,${OWNER_NOTICE_SQL} AS ownerNotice FROM outbox WHERE parked=0 AND ${available} AND retryAt<=?
+      ORDER BY CASE WHEN key LIKE 'attention/%' OR key LIKE 'prompt/%' THEN 0 WHEN key LIKE 'notice/final-pin/%' THEN 2 ELSE 1 END,id LIMIT 1`)
+      .get(...(paused.length ? [excluded] : []), Date.now());
     if (!row) return undefined;
+    const continuation = /^(?:attention\/final-widget-fallback\/)?final\//u.test(string(row.key)) ?
+      this.db.prepare(`SELECT c.token FROM stream_continuations c JOIN bindings b ON b.threadId=c.threadId AND b.lastTurn=c.turnId
+        WHERE c.deliveryKey=? AND c.topicId=b.topicId AND c.cwd=b.cwd`).get(string(row.key)) : undefined;
     return {
-      id: Number(row.id), key: string(row.key), topicId: row.topicId === null ? null : Number(row.topicId), text: string(row.text),
-      markup: row.markup === null ? null : object(JSON.parse(string(row.markup))), projectCwd: typeof row.projectCwd === 'string' ? row.projectCwd : null,
-      sourceThreadId: typeof row.sourceThreadId === 'string' ? row.sourceThreadId : null,
+      ...deliveryContext(row), id: Number(row.id), key: string(row.key), text: string(row.text),
+      markup: continuation ? { inline_keyboard: [[{ text: 'Continue', callback_data: `continue:${string(continuation.token)}` }]] } :
+        row.markup === null ? null : object(JSON.parse(string(row.markup))),
       sessionName: typeof row.sessionName === 'string' ? row.sessionName : null,
       projectLabel: this.workspaceLabel(typeof row.projectCwd === 'string' ? row.projectCwd : null),
-      ownerNotice: row.ownerNotice === 1,
       richPlan: typeof row.richPlan === 'string' ? JSON.parse(row.richPlan) as RichDeliveryPart[] : null,
       nextPart: Number(row.nextPart), messageId: row.messageId === null ? null : Number(row.messageId),
     };
   }
   sending(id: number): void {
     this.db.prepare(`UPDATE outbox SET status='sending',messageId=CASE WHEN key IN (SELECT deliveryKey FROM widget_answers) THEN NULL ELSE messageId END
-      WHERE id=? AND status='pending'`).run(id);
+      WHERE id=? AND status IN ('pending','deferred')`).run(id);
   }
   saveRichPlan(id: number, parts: RichDeliveryPart[]): void {
     this.db.prepare("UPDATE outbox SET richPlan=? WHERE id=? AND status='sending'").run(JSON.stringify(parts), id);
+  }
+  pauseTextDelivery(id: number, parts: RichDeliveryPart[], nextPart: number, messageId: number | null, retryAt = 0): void {
+    // Freeze the actual chunk boundaries (including any entity fallback) together with the cursor.
+    this.db.prepare(`UPDATE outbox SET richPlan=?,nextPart=?,messageId=?,retryAt=?,status=${REQUEUE_SQL} WHERE id=? AND status='sending'`)
+      .run(JSON.stringify(parts), nextPart, messageId, retryAt, id);
   }
   private queueFinalPin(row: Record<string, unknown> | undefined, messageId: number, pin: { ownerId: number; context: DeliveryContext }): void {
     if (!row || messageId < 1 || typeof row.topicId !== 'number' || typeof row.projectCwd !== 'string' || typeof row.sourceThreadId !== 'string' ||
@@ -822,7 +1060,7 @@ export class State {
     const plan: RichDeliveryPart[] = [{ method: 'pinChatMessage', params: { chat_id: pin.ownerId, message_id: messageId },
       pinContext: { threadId: row.sourceThreadId, topicId: row.topicId, cwd: row.projectCwd } }];
     this.db.prepare(`INSERT OR IGNORE INTO outbox(key,topicId,text,markup,at,status,projectCwd,sourceThreadId,sessionName,richPlan)
-      VALUES(?,?,'',NULL,?,'pending',?,?,?,?)`).run(`notice/final-pin/${original}`, row.topicId, Date.now(), row.projectCwd, row.sourceThreadId,
+      VALUES(?,?,'',NULL,?,'deferred',?,?,?,?)`).run(`notice/final-pin/${original}`, row.topicId, Date.now(), row.projectCwd, row.sourceThreadId,
       typeof row.sessionName === 'string' ? row.sessionName : null, JSON.stringify(plan));
   }
   rememberFinalPin(id: number, messageId: number, pin: { ownerId: number; context: DeliveryContext } | undefined): void {
@@ -834,7 +1072,8 @@ export class State {
   acceptRichPart(id: number, index: number, messageId: number | null, pin?: { ownerId: number; context: DeliveryContext }): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const changed = this.db.prepare("UPDATE outbox SET nextPart=?,messageId=? WHERE id=? AND status='sending' AND nextPart=?").run(index + 1, messageId, id, index).changes;
+      // Another operation can report the topic missing while this confirmed part is in flight.
+      const changed = this.db.prepare("UPDATE outbox SET nextPart=?,messageId=? WHERE id=? AND status IN ('sending','blocked') AND nextPart=?").run(index + 1, messageId, id, index).changes;
       if (changed && index === 0 && messageId !== null && pin) this.rememberFinalPin(id, messageId, pin);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
@@ -869,13 +1108,16 @@ export class State {
   uncertain(id: number): void { this.db.prepare("UPDATE outbox SET status='uncertain' WHERE id=?").run(id); }
   deliveryContexts(): DeliveryContext[] {
     return this.db.prepare(`SELECT DISTINCT topicId,projectCwd,sourceThreadId,${OWNER_NOTICE_SQL} AS ownerNotice FROM outbox WHERE status IN ('pending','blocked','deferred','held')`).all()
-      .map(row => ({ topicId: row.topicId, projectCwd: row.projectCwd, sourceThreadId: row.sourceThreadId, ownerNotice: row.ownerNotice === 1 })) as DeliveryContext[];
+      .map(deliveryContext);
   }
   cancelContext(context: DeliveryContext): void {
     this.db.prepare(`UPDATE outbox SET status='cancelled' WHERE topicId IS ? AND projectCwd IS ? AND sourceThreadId IS ? AND ${OWNER_NOTICE_SQL}=? AND status IN ('pending','blocked','deferred','held')`).run(context.topicId, context.projectCwd, context.sourceThreadId, context.ownerNotice ? 1 : 0);
   }
   cancelDelivery(id: number): void { this.db.prepare("UPDATE outbox SET status='cancelled' WHERE id=? AND status IN ('pending','blocked','deferred','sending')").run(id); }
-  pendingFinalCount(): number { return Number(this.db.prepare("SELECT count(*) AS n FROM outbox WHERE key LIKE 'final/%' AND status IN ('pending','blocked','deferred')").get()?.n ?? 0); }
+  pendingFinalCount(): number {
+    return Number(this.db.prepare(`SELECT (SELECT count(*) FROM pending_finals) +
+      (SELECT count(*) FROM outbox WHERE key LIKE 'final/%' AND status IN ('pending','blocked','deferred')) AS n`).get()?.n ?? 0);
+  }
   cancelPrompt(key: string): number | undefined {
     const id = this.promptMessage(key);
     this.db.prepare("UPDATE outbox SET status=CASE WHEN key IN (SELECT c.deliveryKey FROM approval_cards c JOIN approval_requests r ON r.identity=c.requestIdentity WHERE r.status='pending') THEN 'held' ELSE 'cancelled' END WHERE key=? AND status IN ('pending','held','sending')").run(key);
@@ -894,7 +1136,7 @@ export class State {
     this.db.prepare("DELETE FROM turn_stops WHERE status='completed' AND at<?").run(Date.now() - 7 * 24 * 60 * 60_000);
     const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
     this.db.prepare('DELETE FROM file_proposals WHERE at<?').run(cutoff);
-    this.db.prepare("DELETE FROM incoming WHERE at<? AND status IN ('done','rejected')").run(cutoff);
+    this.db.prepare("DELETE FROM incoming WHERE at<? AND status IN ('done','rejected','not_sent')").run(cutoff);
     this.db.prepare("DELETE FROM agent_restarts WHERE json_extract(payload,'$.at')<? AND status IN ('sent','failed','dismissed')").run(cutoff);
     // The sent recovery card identifies both the attempt and the message allowed to recover it.
     this.db.prepare(`DELETE FROM outbox
@@ -904,6 +1146,8 @@ export class State {
         AND NOT (status='sent' AND key IN (
           SELECT 'topic-problem/' || attempt FROM topic_operations WHERE status IN ('failed','uncertain')
         ))`).run(cutoff);
+    this.db.prepare(`DELETE FROM stream_continuations WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE key=stream_continuations.deliveryKey)
+      OR NOT EXISTS (SELECT 1 FROM bindings WHERE threadId=stream_continuations.threadId AND lastTurn=stream_continuations.turnId)`).run();
     this.db.prepare(`DELETE FROM approval_cards WHERE at<? AND
       (requestIdentity IN (SELECT identity FROM approval_requests WHERE status='resolved') OR requestIdentity LIKE 'mcp/%' AND ownerToken='')
       AND deliveryKey NOT IN (SELECT key FROM outbox WHERE status='uncertain')`).run(cutoff);

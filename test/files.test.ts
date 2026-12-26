@@ -2,13 +2,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { linkSync, mkdirSync, readdirSync, readFileSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { RpcError } from '../src/codex.js';
 import { Files, MAX_EXPORT_BYTES } from '../src/files.js';
 import { readConfig, type Config } from '../src/config.js';
 import { TelegramClient, TelegramError } from '../src/telegram.js';
 import { fixture } from './helpers.js';
 import { type Json, type Telegram } from '../src/types.js';
+
+const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
 async function setup() {
   const f = await fixture();
@@ -16,7 +20,7 @@ async function setup() {
   const config: Config = { version: 1, ownerId: 42, roots: [f.projectA, f.projectB], codexBinary: process.execPath, outgoingFiles: true };
   const save = (): void => writeFileSync(join(home, 'config.json'), JSON.stringify(config), { mode: 0o600 });
   save();
-  const files = new Files(home); files.startWorker(42);
+  const files = new Files(home); files.startWorker(42, f.state.deliveryLimit);
   const path = join(f.projectA, 'demo.txt'); writeFileSync(path, 'synthetic demo');
   const calls: { method: string; params: Json; name: string; bytes: Buffer }[] = [];
   const telegram: Telegram = {
@@ -69,7 +73,7 @@ test('legacy file producers use the same automatic scratch root as the relay wit
 test('export producer runs in another process alongside singleton State, without a bot token', async () => {
   const f = await setup();
   try {
-    const run = spawnSync(process.execPath, [resolve('dist/src/cli.js'), 'send-file', f.path, '--session', 'thread-a', '--no-wait'], {
+    const run = spawnSync(process.execPath, [cli, 'send-file', f.path, '--session', 'thread-a', '--no-wait'], {
       encoding: 'utf8', windowsHide: true, env: { ...process.env, CODEX_TELEGRAM_RELAY_HOME: f.home, CODEX_THREAD_ID: 'thread-b' },
     });
     assert.equal(run.status, 0, run.stderr);
@@ -101,7 +105,7 @@ test('exports default off and local preferences need no credential or Codex exec
     delete f.config.outgoingFiles; f.save();
     assert.equal(readConfig(f.home).outgoingFiles, undefined);
     assert.throws(() => f.files.enqueue({ path: f.path }, f.projectA, ''), /disabled/u);
-    const run = spawnSync(process.execPath, [resolve('dist/src/cli.js'), 'files', 'enable'], { encoding: 'utf8', windowsHide: true, env: { ...process.env, CODEX_TELEGRAM_RELAY_HOME: f.home } });
+    const run = spawnSync(process.execPath, [cli, 'files', 'enable'], { encoding: 'utf8', windowsHide: true, env: { ...process.env, CODEX_TELEGRAM_RELAY_HOME: f.home } });
     assert.equal(run.status, 0, run.stderr); assert.equal(readConfig(f.home).outgoingFiles, true);
     assert.equal(f.files.enqueue({ path: f.path }, f.projectA, '').status, 'pending');
   } finally { f.close(); }
@@ -111,7 +115,7 @@ test('concurrent producer processes and cleanup preserve every reserved snapshot
   const f = await setup(); let running = true;
   const pump = (async () => { while (running) { await f.flush(); await new Promise(done => setTimeout(done, 5)); } })();
   try {
-    const code = `import { Files } from './dist/src/files.js';
+    const code = `import { Files } from ${JSON.stringify(new URL('../src/files.js', import.meta.url).href)};
       const files = new Files(process.argv[1]);
       const results = [];
       try { for (let i=0;i<3;i++) results.push(files.enqueue({path:process.argv[2],session:'thread-a',requestId:process.argv[3]+'-'+i})); }
@@ -234,6 +238,55 @@ test('revoked opt-in, owner changes, ignored, closed and moved sessions cannot u
   }
 });
 
+test('a temporary Codex outage defers unsent uploads without extending their original expiry', async () => {
+  for (const failure of ['list', 'read', 'metadata']) {
+    const f = await setup();
+    try {
+      const current = f.files.enqueue({ path: f.path, session: 'thread-a', requestId: 'live-file' });
+      const expired = f.files.enqueue({ path: f.path, session: 'thread-a', requestId: 'expiring-file' });
+      const list = f.codex.list.bind(f.codex); const read = f.codex.read.bind(f.codex);
+      if (failure === 'list') f.codex.list = async () => { throw new RpcError('Codex is disconnected.', false); };
+      if (failure === 'read') f.codex.read = async () => { throw new RpcError('Metadata timeout.', true); };
+      if (failure === 'metadata') {
+        f.codex.list = async () => [];
+        f.codex.loaded = async () => ['thread-a'];
+      }
+      await f.flush(); await f.flush();
+      assert.equal(await f.flush(), false, 'A failed check must not immediately spin on the same job.');
+      assert.equal(f.calls.length, 0);
+      assert.equal(f.files.status(current.id).status, 'pending', failure);
+      assert.equal(f.files.status(expired.id).status, 'pending', failure);
+      f.codex.list = list; f.codex.read = read;
+      const db = new DatabaseSync(join(f.home, 'state.sqlite'));
+      try {
+        db.prepare('UPDATE file_jobs SET at=? WHERE id=?').run(Date.now() - 11 * 60_000, expired.id);
+        db.exec('UPDATE file_jobs SET retryAt=0');
+      } finally { db.close(); }
+      await f.flush();
+      assert.equal(f.files.status(expired.id).status, 'rejected');
+      assert.equal(f.files.status(current.id).status, 'sent');
+      assert.equal(f.calls.length, 1);
+    } finally { f.close(); }
+  }
+});
+
+test('a verified missing native thread and route retirement during a failed check reject unsent files', async () => {
+  for (const reason of ['missing', 'retired']) {
+    const f = await setup();
+    try {
+      const request = f.files.enqueue({ path: f.path, session: 'thread-a' });
+      f.codex.read = async id => {
+        if (reason === 'missing') throw new RpcError(`Codex rejected the request: thread not loaded: ${id}`, false);
+        f.state.setSessionArchived(id, true);
+        throw new RpcError('Codex is disconnected.', false);
+      };
+      await f.flush();
+      assert.equal(f.calls.length, 0);
+      assert.equal(f.files.status(request.id).status, 'rejected');
+    } finally { f.close(); }
+  }
+});
+
 test('a slow file upload leaves the ordinary outbox and questions usable', async () => {
   const f = await setup();
   try {
@@ -282,21 +335,203 @@ test('crash recovery marks sending uncertain, expires old pending and preserves 
     const db = new DatabaseSync(join(f.home, 'state.sqlite'));
     db.prepare("UPDATE file_jobs SET status='sending' WHERE id=?").run(sent.id);
     db.prepare('UPDATE file_jobs SET at=? WHERE id=?').run(Date.now() - 11 * 60_000, expired.id); db.close();
-    f.files.startWorker(42);
+    f.files.startWorker(42, f.state.deliveryLimit);
     assert.equal(f.files.status(sent.id).status, 'uncertain'); assert.equal(f.files.status(expired.id).status, 'rejected');
     await f.flush(); assert.equal(f.files.status(pending.id).status, 'sent'); assert.equal(f.calls.length, 1);
   } finally { f.close(); }
 });
 
-test('429 retains an unsent snapshot with a cooldown; 400 rejects and never falls back blindly', async () => {
+test('429 retains an unsent snapshot with a cooldown; 400 rejects and never falls back blindly', async t => {
   const f = await setup();
   try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
     const result = f.files.enqueue({ path: f.path, session: 'thread-a' });
     await f.flush({ ...f.telegram, upload: async () => { throw new TelegramError('rate', 429, 60); } });
     assert.equal(f.files.status(result.id).status, 'pending'); assert.equal(await f.flush(), false);
-    const db = new DatabaseSync(join(f.home, 'state.sqlite')); db.exec('UPDATE file_jobs SET retryAt=0'); db.close();
+    now += 60_000;
     await f.flush({ ...f.telegram, upload: async () => { throw new TelegramError('bad file', 400); } });
     assert.equal(f.files.status(result.id).status, 'rejected'); assert.equal(await f.flush(), false);
+  } finally { f.close(); }
+});
+
+function setExport(home: string, action: 'enable' | 'disable'): void {
+  const run = spawnSync(process.execPath, [cli, 'files', action], {
+    encoding: 'utf8', windowsHide: true, env: { ...process.env, CODEX_TELEGRAM_RELAY_HOME: home },
+  });
+  assert.equal(run.status, 0, run.stderr);
+}
+
+test('export preferences report the saved state even when queue cleanup fails', async () => {
+  const f = await setup();
+  try {
+    const request = f.files.enqueue({ path: f.path, session: 'thread-a' });
+    const db = new DatabaseSync(join(f.home, 'state.sqlite'));
+    try {
+      db.exec("CREATE TRIGGER pause_cleanup BEFORE UPDATE OF status ON file_jobs BEGIN SELECT RAISE(ABORT, 'private queue detail'); END");
+      for (const action of ['disable', 'enable']) {
+        const run = spawnSync(process.execPath, [cli, 'files', action], {
+          encoding: 'utf8', windowsHide: true, env: { ...process.env, CODEX_TELEGRAM_RELAY_HOME: f.home },
+        });
+        assert.equal(run.status, 1);
+        assert.equal(readConfig(f.home).outgoingFiles, action === 'enable');
+        assert.match(run.stderr, action === 'enable' ? /enabled and saved/u : /disabled and saved/u);
+        assert.match(run.stderr, /queue cleanup failed/u);
+        assert.doesNotMatch(run.stderr, /private queue detail/u);
+      }
+      db.exec('DROP TRIGGER pause_cleanup');
+    } finally { db.close(); }
+    await f.flush();
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.files.status(request.id).status, 'rejected');
+  } finally { f.close(); }
+});
+
+test('disabling and re-enabling export during a 429 cooldown does not revive the upload after restart', async t => {
+  const f = await setup();
+  try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
+    const request = { path: f.path, session: 'thread-a' };
+    const old = f.files.enqueue(request);
+    await f.flush({ ...f.telegram, upload: async () => { throw new TelegramError('rate', 429, 60); } });
+    assert.equal(f.files.status(old.id).status, 'pending');
+    setExport(f.home, 'disable');
+    setExport(f.home, 'enable');
+    f.files.startWorker(42, f.state.deliveryLimit);
+    const db = new DatabaseSync(join(f.home, 'state.sqlite'));
+    try { db.exec('UPDATE file_jobs SET retryAt=0'); } finally { db.close(); }
+    await f.flush();
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.files.status(old.id).status, 'rejected');
+    assert.deepEqual(readdirSync(join(f.home, 'outgoing')), []);
+    const fresh = f.files.enqueue({ ...request, requestId: 'fresh-export' });
+    assert.equal(await f.flush(), false);
+    now += 60_000;
+    await f.flush();
+    assert.equal(f.files.status(fresh.id).status, 'sent');
+    assert.equal(f.calls.length, 1);
+  } finally { f.close(); }
+});
+
+test('upload flood control survives worker restart and lets urgent chat messages go first', async t => {
+  const f = await setup();
+  try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
+    const first = f.files.enqueue({ path: f.path, session: 'thread-a' });
+    await f.flush({ ...f.telegram, upload: async () => { throw new TelegramError('rate', 429, 120); } });
+    f.files.startWorker(42, f.state.deliveryLimit);
+    f.state.enqueue('attention/other', 102, 'Priority');
+    now += 119_999;
+    await f.drain();
+    assert.equal(f.messages.sent().length, 0);
+    assert.equal(await f.flush(), false);
+    now++;
+    assert.equal(await f.flush(), false);
+    await f.drain();
+    assert.equal(f.messages.sent().length, 1);
+    assert.ok(await f.flush());
+    assert.equal(f.files.status(first.id).status, 'sent');
+  } finally { f.close(); }
+});
+
+test('a message 429 during file authorization pauses the claim and preserves the original ten-minute expiry', async t => {
+  const f = await setup();
+  try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
+    const request = f.files.enqueue({ path: f.path, session: 'thread-a' });
+    const call = f.messages.call.bind(f.messages);
+    let attempts = 0;
+    f.messages.call = async (method, params) => {
+      if (method === 'sendMessage' && ++attempts === 1) throw new TelegramError('Flood', 429, 7200);
+      return call(method, params);
+    };
+    f.state.enqueue('commentary/1', 102, 'Other project');
+    await f.files.flushOne(f.telegram, async () => { await f.drain(); return true; }, new AbortController().signal);
+    assert.equal(f.files.status(request.id).status, 'pending');
+    assert.equal(f.calls.length, 0);
+    now += 600_001;
+    await f.flush();
+    assert.equal(f.files.status(request.id).status, 'rejected');
+    assert.deepEqual(readdirSync(join(f.home, 'outgoing')), []);
+    now += 6599998;
+    await f.drain(); assert.equal(attempts, 1);
+    now++;
+    await f.drain(); assert.equal(attempts, 2);
+  } finally { f.close(); }
+});
+
+test('a late file 429 cannot shorten a longer message pause', async t => {
+  const f = await setup();
+  try {
+    let now = Date.now(); t.mock.method(Date, 'now', () => now);
+    f.files.enqueue({ path: f.path, session: 'thread-a' });
+    const call = f.messages.call.bind(f.messages);
+    let attempts = 0;
+    f.messages.call = async (method, params) => {
+      if (method === 'sendMessage' && ++attempts === 1) throw new TelegramError('Flood', 429, 180);
+      return call(method, params);
+    };
+    await f.flush({ ...f.telegram, upload: async () => {
+      f.state.enqueue('commentary/a', 101, 'Message'); await f.drain();
+      throw new TelegramError('Shorter', 429, 3);
+    } });
+    now += 179_999;
+    assert.equal(await f.flush(), false);
+    assert.equal(f.calls.length, 0);
+    now++;
+    assert.ok(await f.flush());
+    assert.equal(f.calls.length, 1);
+  } finally { f.close(); }
+});
+
+test('revocation cancels preparation and rejects a late 429 without disturbing an in-flight upload', async () => {
+  const f = await setup();
+  try {
+    const request = { path: f.path, session: 'thread-a' };
+    const active = f.files.enqueue({ ...request, requestId: 'active-upload' });
+    const staged = f.files.enqueue({ ...request, requestId: 'staged-upload' });
+    const db = new DatabaseSync(join(f.home, 'state.sqlite'));
+    try { db.prepare("UPDATE file_jobs SET status='preparing' WHERE id=?").run(staged.id); } finally { db.close(); }
+    let during: string | undefined;
+    await f.flush({ ...f.telegram, upload: async () => {
+      Files.setEnabled(f.home, false);
+      Files.setEnabled(f.home, true);
+      during = f.files.status(active.id).status;
+      throw new TelegramError('rate', 429, 60);
+    } });
+    assert.equal(during, 'sending');
+    assert.equal(f.files.status(staged.id).status, 'rejected');
+    assert.equal(f.files.status(active.id).status, 'rejected');
+    assert.deepEqual(readdirSync(join(f.home, 'outgoing')), []);
+    assert.equal(await f.flush(), false);
+  } finally { f.close(); }
+});
+
+test('a missing export directory defers only its own file and rechecks the route on return', async () => {
+  const f = await setup();
+  try {
+    const request = f.files.enqueue({ path: f.path, session: 'thread-a' });
+    const other = join(f.projectB, 'healthy.txt'); writeFileSync(other, 'other');
+    const healthy = f.files.enqueue({ path: other, session: 'thread-b' });
+    const offline = join(f.dir, 'offline');
+    renameSync(f.projectA, offline);
+    await f.bridge.discover();
+    await f.flush(); await f.flush();
+    assert.equal(f.files.status(request.id).status, 'pending');
+    assert.equal(f.files.status(healthy.id).status, 'sent');
+    assert.equal(f.calls.length, 1);
+    renameSync(offline, f.projectA);
+    const db = new DatabaseSync(join(f.home, 'state.sqlite'));
+    try {
+      db.exec('UPDATE file_jobs SET retryAt=0');
+      await f.flush();
+      assert.equal(f.files.status(request.id).status, 'pending', 'Wait for native reattachment after remount');
+      assert.equal(f.calls.length, 1);
+      await f.bridge.discover();
+      db.exec('UPDATE file_jobs SET retryAt=0');
+    } finally { db.close(); }
+    await f.flush();
+    assert.equal(f.files.status(request.id).status, 'sent');
+    assert.equal(f.calls[1]!.params.message_thread_id, 101);
   } finally { f.close(); }
 });
 
@@ -307,6 +542,53 @@ test('queue admission is bounded and a legacy relay cannot silently accept expor
     assert.throws(() => f.files.enqueue({ path: f.path, session: 'thread-a', requestId: 'request-overflow' }), /full/u);
     const db = new DatabaseSync(join(f.home, 'state.sqlite')); db.exec('DELETE FROM file_runtime'); db.close();
     assert.throws(() => f.files.enqueue({ path: f.path, session: 'thread-a' }), /Restart/u);
+  } finally { f.close(); }
+});
+
+test('migration preserves an enabled legacy queue only until expiry or the first revocation', async () => {
+  const f = await setup();
+  try {
+    const request = { path: f.path, session: 'thread-a' };
+    const live = f.files.enqueue({ ...request, requestId: 'legacy-live' });
+    const expired = f.files.enqueue({ ...request, requestId: 'legacy-expired' });
+    const delayed = f.files.enqueue({ ...request, requestId: 'legacy-delayed' });
+    const unknown = f.files.enqueue({ ...request, requestId: 'legacy-uploading' });
+    const db = new DatabaseSync(join(f.home, 'state.sqlite'));
+    try {
+      db.exec('ALTER TABLE file_jobs DROP COLUMN exportGrant');
+      db.prepare('UPDATE file_jobs SET at=? WHERE id=?').run(Date.now() - 11 * 60_000, expired.id);
+      db.prepare('UPDATE file_jobs SET retryAt=? WHERE id=?').run(Date.now() + 60_000, delayed.id);
+      db.prepare("UPDATE file_jobs SET status='sending' WHERE id=?").run(unknown.id);
+    } finally { db.close(); }
+    const migrated = new Files(f.home);
+    try {
+      migrated.startWorker(42, f.state.deliveryLimit);
+      Files.setEnabled(f.home, true);
+      assert.equal(migrated.status(expired.id).status, 'rejected');
+      assert.equal(migrated.status(delayed.id).status, 'pending');
+      await migrated.flushOne(f.telegram, binding => f.bridge.allowsFile(binding), new AbortController().signal);
+      assert.equal(migrated.status(live.id).status, 'sent');
+      Files.setEnabled(f.home, false);
+      assert.equal(migrated.status(delayed.id).status, 'rejected');
+      assert.equal(migrated.status(unknown.id).status, 'uncertain');
+      assert.equal(f.calls.length, 1);
+    } finally { migrated.close(); }
+  } finally { f.close(); }
+});
+
+test('a change of grant while authorizing prevents upload even if queue cleanup was interrupted', async () => {
+  const f = await setup();
+  try {
+    const stale = f.files.enqueue({ path: f.path, session: 'thread-a' });
+    await f.files.flushOne(f.telegram, async () => {
+      // Simulate exit between the settings write and the CLI's best-effort sweep of revoked snapshots.
+      f.config.outgoingFileGrant = '12345678-9000-4000-8000-012345678901';
+      f.save();
+      return true;
+    }, new AbortController().signal);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.files.status(stale.id).status, 'rejected');
+    assert.deepEqual(readdirSync(join(f.home, 'outgoing')), []);
   } finally { f.close(); }
 });
 

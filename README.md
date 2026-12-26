@@ -35,7 +35,7 @@ Install Codex Telegram Relay on my computer: https://github.com/data-will-be-her
 Follow the README's "Agent-assisted installation" instructions. Before pairing or starting the relay, explain the remote-control risk and recommend the Telegram account/device protections in that workflow. Explain automatic discovery versus selected projects and ask which mode I want before configuring it. Complete local installation and help me pair my own Telegram bot. If the installed release supports file exports, offer to help add artifact-delivery instructions to my AGENTS.md. I will enter the token locally with hidden input; do not ask me to paste it into this chat.
 ```
 
-[Public preview v0.1.25](https://github.com/data-will-be-here/codex-telegram-relay/releases/tag/v0.1.25) remembers your confirmed `/model` and `/permissions` choices for new conversations. Check them in `/new` or use project defaults for one session. `/clear` keeps the current session’s settings. Use `/approvals` to recover pending file reviews. Supported MCP confirmations and replies sent during a running turn now appear in the session topic.
+[Public preview v0.1.26](https://github.com/data-will-be-here/codex-telegram-relay/releases/tag/v0.1.26) adds **Continue** after a broken Codex response stream. Review MCP confirmations in Telegram and bring back a pending card with `/approvals`. New installations use Classic. Existing view preferences are preserved.
 
 `main` is the release branch; ongoing development and contribution PRs use `dev`. Install a version tag as shown below for a reproducible release.
 
@@ -86,7 +86,7 @@ Install from the GitHub source release. No npm registry package is published.
 > **Account security:** This bot is remote control of Codex. Anyone controlling your paired Telegram account can act within the connected sessions' permissions and may obtain readable files or their contents. Protect the account, bot token and computer/server. Enable Telegram's cloud password (Two-Step Verification), an app passcode with auto-lock, and a device screen lock; review active sessions. The cloud password protects new logins, not an already unlocked session. See the [security guidance](SECURITY.md#protect-the-account-you-pair).
 
 ```sh
-git clone --branch v0.1.25 https://github.com/data-will-be-here/codex-telegram-relay.git
+git clone --branch v0.1.26 https://github.com/data-will-be-here/codex-telegram-relay.git
 cd codex-telegram-relay
 npm ci
 npm start -- doctor
@@ -117,7 +117,7 @@ codex-telegram-relay start
 
 ### Upgrade an existing installation
 
-**Before upgrading to v0.1.25, stop the relay and back up its complete private state directory** (including SQLite sidecar files, configuration and pairing). Keep that backup private. Version 0.1.25 stores confirmed choices and pending file changes in the private SQLite database. State introduced in v0.1.21 stores per-turn task labels and persists review/settings screen plans alongside widget/table/file delivery progress, status snapshots and new-session/reset state. **In-place downgrade to v0.1.19 or older is unsupported even after queues drain**: old code cannot use the upgraded database layout. Do not use an older release to handle pending v0.1.22 screen deliveries, approval Details or pin jobs. For rollback, stop every relay process and restore a compatible pre-upgrade backup; restoring it does not undo later Telegram/Codex actions, so reconcile post-backup deliveries and sessions before restarting. Prefer a forward fix if newer state must be preserved.
+**Before upgrading to v0.1.26, stop the relay and back up its complete private state directory** (including SQLite sidecar files, configuration and pairing). Keep that backup private. Keep the CLI and worker on the same version. Version 0.1.26 records one-use continuation buttons, delivery cooldowns and file export permissions in the private SQLite database. It preserves saved choices and pending file changes. State introduced in v0.1.21 stores per-turn task labels and persists review/settings screen plans alongside widget/table/file delivery progress, status snapshots and new-session/reset state. **In-place downgrade to v0.1.19 or older is unsupported even after queues drain**: old code cannot use the upgraded database layout. Do not use an older release to handle pending v0.1.22 screen deliveries, approval Details or pin jobs. For rollback, stop every relay process and restore a compatible pre-upgrade backup; restoring it does not undo later Telegram/Codex actions, so reconcile post-backup deliveries and sessions before restarting. Prefer a forward fix if newer state must be preserved.
 
 Since v0.1.20, newly opened sessions wait for their first local Codex message before the relay creates a topic. Existing saved topics explain this waiting state instead of reporting a connection failure. Readiness is retried automatically without submitting or replaying instructions.
 
@@ -237,7 +237,7 @@ Setup and each relay start synchronize the English command menu with `setMyComma
 | Input | Behaviour |
 | --- | --- |
 | Text in a project topic | Answer its pending question; otherwise steer the running turn or start a turn in the idle session |
-| `/sessions` | Show the saved session/topic bindings |
+| `/sessions` | Show saved topics, session IDs and connection status |
 | `/close` | Pick an idle session to unload and archive immediately |
 | `/new [PATH]` | Choose a conversation location, or open an existing project folder directly |
 | `/clear` | Start a fresh conversation in this topic, preserving Telegram history, model settings and supported permissions |
@@ -279,7 +279,9 @@ If Telegram rejects the request, the saved name is retained. If the result is un
 
 ## Experimental activity widgets (v0.1.20)
 
-Send `/view` in any topic or directly in the bot chat and choose `Classic` or `Widgets · experimental`, or use `/view widgets` directly. Widgets is the default for fresh v0.1.21 installations. Upgrades preserve the saved mode; older installations without an explicit view remain Classic. One relay-wide preference applies to all current and future sessions and survives restarts. It applies to following turns; running turns keep their original view. `/view classic` restores the classic view for all topics. On first upgrade from per-session preferences, Widgets is retained if any saved session had it enabled; later global choices take precedence. `/status` shows the shared view. No local opt-in, separate web server or Telegram Mini App setup is needed.
+New installations use **Classic** by default. Experimental cards require widget support in Telegram. When available, select them with `/view widgets` in any topic or in the bot chat. Use `/view classic` to return to text, `/view` to open the menu or `/status` to check the current view. The setting applies to all current and future sessions and survives restarts. Running turns keep their original view.
+
+Upgrades keep the saved view, including Widgets. If an older installation has only per-session preferences, the relay selects Widgets if any session used it. Otherwise it starts in Classic. No extra local configuration, web server or Telegram Mini App is needed.
 
 A turn lasting more than about a second can produce one activity card. It updates in place with the project/task, status, elapsed time, structured-plan counters, a brief assistant progress summary and up to three recent actions. Safe details distinguish file basenames, known command runners and tool names; raw command arguments, tool payload/output and reasoning are excluded. Failed commands do not automatically label the whole turn failed. No iteration budget, ETA or overall percentage is invented. Native task/plan text keeps its language; service labels are English.
 
@@ -423,6 +425,18 @@ An explicit `--codex-bin PATH` selects fixed mode. A failed fixed choice does no
 
 `npm start -- doctor --check-codex-update` optionally reads the official public stable-version metadata. Normal startup and reconnect do not check or install Codex updates, change `CODEX_HOME`, or restart the shared daemon. CI checks both the pinned baseline and a separately resolved current stable installation/proxy command; this smoke test is not a full Telegram acceptance test.
 
+**Local diagnostics.** After setup says “Pairing saved locally”, the bot is paired even if Telegram did not confirm the welcome message. Check the chat, run `npm start -- doctor`, then use `npm start`. No second setup is needed.
+
+Doctor checks the Codex connection and Telegram independently. It reports private-topic support, webhook status, pending work, uncertain outcomes and operations still marked in progress. Before repeating an operation with no confirmed outcome, check Telegram and Codex. A saved topic in `/sessions` can be disconnected or paused. The status beside it explains the local reason when known.
+
+`doctor` reports incoming operations that never reached dispatch, definite rejections and uncertain outcomes separately. If a write was attempted without confirmation, check Codex before repeating the instruction. A confirmed instruction can still be running. When `/model` or `/permissions` succeeds in the current session, the relay reports any separate failure to save the choice for `/new`.
+
+If Telegram returns HTTP 429 for a queued message or upload, both queues pause for that chat until the [requested retry time](https://core.telegram.org/bots/api#responseparameters). The deadline survives a normal restart. Polling continues. Urgent notices and prompts get priority when delivery resumes. Pending exports keep their original ten-minute expiry. During a topic creation cooldown, `/repair` shows the remaining time. You can still use `/bind` in an existing topic.
+
+`doctor` also shows any active delivery pause, SQLite and WAL file sizes, queue sizes and the age of the oldest pending entries when known. These are aggregate measurements. The check never prunes records or retries messages.
+
+For a report to share, run `node --no-warnings dist/src/cli.js doctor --redact` from the built checkout. It omits paths, session rows and the bot username. Counts and software versions remain visible. Review the report before sharing. Neither a successful bot check nor an empty queue confirms delivery to a particular topic.
+
 If discovery fails, select the installed native executable explicitly:
 
 ```sh
@@ -434,11 +448,15 @@ On Windows use an absolute path to codex.exe. An existing but invalid fixed or l
 Known unanswered host questions now survive later turns and reconnects. Recovery extends only as far back as those known questions require; unrelated older questions are not imported. Very large questions and capacity limits produce terminal notices. Partial question answers are kept privately for up to seven days and restored only when stable identity and question contents match. A rejected native input remains retryable; accepted or uncertain input is not automatically repeated.
 ## Recovering approval cards
 
+If the Codex response stream breaks and the turn fails, the relay explains the interruption and keeps any partial answer. **Continue** asks Codex to check what finished before doing the remaining work. It starts one new turn in the same conversation only when the failed turn is still the latest and the session is free. The relay never resends your original instruction automatically. If the result of a click is uncertain, check the topic before sending another instruction. A connection failure does not undo earlier changes.
+
 If an approval could not be delivered, use Show approval again on its warning or send `/approvals` inside the session topic. This explicitly restores a live review card; it never approves a command or starts another session. Repeated clicks while delivery is pending do not create another attempt. Previous controls are retired, and a decision already submitted to Codex cannot be rearmed. This works for relay-only sessions without an open terminal.
 
 For file changes, `/approvals` also looks for the exact pending diff. A late or revised patch can refresh the review automatically. Open **Details** for long changes. If the diff is missing, incomplete or larger than the 1 MiB review limit, the relay disables Allow and offers supported rejection controls. If Codex is waiting but has not replayed the request, retry `/approvals` after reconnection or use `/stop` to interrupt the turn.
 
-MCP tool confirmations appear in the session topic with **Allow once**, **Decline**, and **Cancel request** where supported. This includes Railway's own deployment confirmation. For Railway deployment, **Allow once** requires a matching staged-change snapshot in the current turn. The card shows the project, environment and affected resources. Use Railway to review exact configuration values. Unsupported forms and browser or identity verification flows show the reason and point to `/stop`. While an MCP request is pending, the relay gives one reminder and does not forward new ordinary instructions or react to them with 👀. After reconnect, only a new live request from Codex can open a fresh card.
+Use `/approvals` in the session topic to bring back a live MCP request. For confirmations without input fields, the relay shows the server’s full prompt as plain text with **Allow once**, **Decline**, and **Cancel request**. Read the prompt carefully. The server supplies this text and can omit details. The relay never appends raw tool arguments. Railway deployments still require a matching staged-change snapshot from the current turn. The card shows the project, environment and affected resources.
+
+The prompt is sent to your private Telegram chat and stored in the local delivery queue. The relay withholds prompts with recognizable credentials or hidden characters. Filtering cannot detect every secret. Forms requiring input and confirmations that cannot be displayed safely offer only **Decline** and **Cancel request**. Browser flows and identity checks have a status card. `/stop` interrupts the entire waiting turn. While MCP is waiting, ordinary instructions stay in Telegram and get no 👀 reaction. After a reconnect, only a live request from Codex can open a fresh card.
 
 A proven failure before connection retries automatically after three seconds, preserving confirmed parts of a long review. A genuinely unknown send is not replayed automatically; explicit recovery creates a new attempt while preserving the original native request identity. Unsupported native requests still require Codex's own interface.
 

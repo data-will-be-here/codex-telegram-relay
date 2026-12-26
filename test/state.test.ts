@@ -77,11 +77,13 @@ test('message mode defaults to all and persists across restarts', () => {
   } finally { state.close(); temp.close(); }
 });
 
-test('fresh installations default to Widgets and preserve a later Classic selection across restarts', () => {
+test('fresh installations default to Classic and preserve either explicit view across restarts', () => {
   const temp = temporary(); const home = join(temp.dir, 'fresh-view'); let state = new State(home);
   try {
+    assert.equal(state.viewMode(), 'classic');
+    state.close(); state = new State(home); assert.equal(state.viewMode(), 'classic');
+    state.setViewMode('widgets'); state.close(); state = new State(home);
     assert.equal(state.viewMode(), 'widgets');
-    state.close(); state = new State(home); assert.equal(state.viewMode(), 'widgets');
     state.setViewMode('classic'); state.close(); state = new State(home);
     assert.equal(state.viewMode(), 'classic');
   } finally { state.close(); temp.close(); }

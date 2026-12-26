@@ -9,6 +9,23 @@ import { RpcError } from '../src/codex.js';
 import { ClearSettingsError, captureClearSettingsSnapshot, equivalentClearSettings, type ClearSettingsSnapshot } from '../src/clear-settings.js';
 import { array, object, string, type Codex, type Json, type Session, type Telegram, type MessageMode, type UserInput, type ModelSettings, type PermissionPatch, type PermissionSnapshot } from '../src/types.js';
 
+// Batch only the fixture writes. Each entry still goes through State.enqueue,
+// and the transaction ends before any delivery, capacity probe or restart.
+export function seedQueue(state: State, count: number, entry: (index: number) => [string, number, string]): void {
+  if (!count) return;
+  const db = state['db'];
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (let i = 0; i < count - 1; i++) state.enqueue(...entry(i));
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  // Exercise the final slot with an ordinary standalone write.
+  state.enqueue(...entry(count - 1));
+}
+
 export function messageBody(message: Json): string {
   const text = string(message.text);
   return text.startsWith('» ') ? text.slice(text.indexOf('\n\n') + 2) : text;
