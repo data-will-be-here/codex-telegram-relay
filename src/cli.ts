@@ -14,11 +14,12 @@ import { relayVersion } from './runtime-info.js';
 import { doctor } from './doctor.js';
 import { Drafts } from './drafts.js';
 import { syncCommandMenu } from './commands.js';
-import { configExists, dataDirectory, loadConfig, readConfig, saveConfig, updateConfig, validateBinary, protectWindowsDirectory, type Config } from './config.js';
+import { configureBot } from './bot-setup.js';
+import { inspectBot, requireTopics } from './bot-settings.js';
+import { assertFreshSetup, botSetupDeadline, configExists, dataDirectory, loadConfig, readConfig, readBotToken, updateConfig, validateBinary, protectWindowsDirectory } from './config.js';
 import { Files, type FileRequest } from './files.js';
 import { Outbox, TelegramClient, TelegramError } from './telegram.js';
-import { array, integer, object, string, type Json } from './types.js';
-import { withProjectHeader } from './format.js';
+import { array, object, string, type Json } from './types.js';
 import { checkForUpdates } from './updates.js';
 
 function binaryFlag(args: string[]): string | undefined {
@@ -50,21 +51,13 @@ async function secret(question: string): Promise<string> {
   });
 }
 
-async function verifyBot(telegram: TelegramClient): Promise<string> {
-  const me = object(await telegram.call('getMe'));
-  if (me.is_bot !== true || me.has_topics_enabled !== true) throw new Error('Enable private-chat topics for your bot in @BotFather, then run setup again.');
-  const webhook = object(await telegram.call('getWebhookInfo'));
-  if (string(webhook.url)) throw new Error('This bot has a webhook. Use a dedicated bot; the relay will not remove another application’s webhook.');
-  return string(me.username);
-}
-
 async function commandMenu(telegram: TelegramClient, ownerId: number): Promise<void> {
   if (!await syncCommandMenu(telegram, ownerId)) console.error('Command menu could not be fully updated. Relay messaging is unaffected; restart to retry.');
 }
 
 async function setup(args: string[]): Promise<void> {
   const home = dataDirectory();
-  if (configExists(home)) throw new Error(`Configuration already exists at ${home}. Keep its token private. Use projects add PATH to add a project.`);
+  assertFreshSetup(home);
   const scopeIndex = args.indexOf('--scope');
   const scope = scopeIndex >= 0 ? args[scopeIndex + 1] : 'selected';
   if (scope !== 'all' && scope !== 'selected') throw new Error('Use setup --scope all or setup --scope selected.');
@@ -94,36 +87,8 @@ async function setup(args: string[]): Promise<void> {
     }
     const token = await secret('Bot token from @BotFather (hidden): ');
     if (!/^\d{5,16}:[A-Za-z0-9_-]{20,200}$/u.test(token)) throw new Error('Token format is invalid.');
-    const telegram = new TelegramClient(token);
-    const username = await verifyBot(telegram);
-    const { randomBytes } = await import('node:crypto');
-    const code = randomBytes(12).toString('hex');
-    console.log(`Send /start ${code} to @${username} in a PRIVATE chat within 5 minutes.`);
-    let offset: number | undefined;
-    let ownerId: number | undefined;
-    const deadline = Date.now() + 5 * 60_000;
-    while (!ownerId && Date.now() < deadline) {
-      const updates = array(await telegram.call('getUpdates', { offset, timeout: 20, allowed_updates: ['message'] }));
-      for (const raw of updates) {
-        const update = object(raw); const message = object(update.message); const from = object(message.from); const chat = object(message.chat);
-        const id = integer(update.update_id); if (id !== undefined) offset = id + 1;
-        if (message.text === `/start ${code}` && chat.type === 'private' && from.is_bot === false && from.id === chat.id) ownerId = integer(from.id);
-      }
-    }
-    if (!ownerId) throw new Error('Pairing timed out. No configuration saved.');
-    const config: Config = { version: 1, ownerId, roots, codexBinary: selection.config.codexBinary,
-      codexSelection: selection.config.codexSelection!, sessionScope: scope };
-    saveConfig(home, config, token);
-    console.log('Pairing saved locally.\nCheck the connection with npm start -- doctor.\nStart the relay with npm start.');
-    const greeting = object(await telegram.call('sendMessage', {
-      chat_id: ownerId,
-      ...withProjectHeader({ text: `Paired with your local Codex Telegram Relay. Start the relay on your computer to connect ${scope === 'all' ? 'all interactive Codex sessions, including future projects' : 'the selected projects'}.`, entities: [] }),
-    }).catch(() => undefined));
-    if ((integer(greeting.message_id) ?? 0) < 1 || object(greeting.chat).id !== ownerId) {
-      throw new Error('Delivery of the welcome message was not confirmed. Your pairing is saved. Check Telegram. You do not need to repeat setup.');
-    }
-    console.log('Telegram confirmed the welcome message.');
-    await commandMenu(telegram, ownerId);
+    await configureBot(home, { token, selected: { version: 1, roots, codexBinary: selection.config.codexBinary,
+      codexSelection: selection.config.codexSelection!, sessionScope: scope } });
   } finally { codex.close(); }
 }
 
@@ -141,12 +106,19 @@ async function start(args: string[]): Promise<void> {
   }
   const override = binaryFlag(args);
   const { config, token } = loadConfig(home, { deferBinary: true });
+  if (config.botSetup?.pending) throw new Error('Bot setup is unfinished. Stop the relay and run npm start -- bot configure.');
   let savedSelection = structuredClone(config);
   let selectionNeedsSave = false;
   if (args.includes('--codex-auto') && !override) { config.codexSelection = { mode: 'auto' }; selectionNeedsSave = true; }
   const telegram = new TelegramClient(token);
+  const retryAt = botSetupDeadline(home, config);
+  while (retryAt > Date.now()) {
+    const remaining = retryAt - Date.now();
+    console.error(`Telegram asked to wait. Startup resumes in ${Math.ceil(remaining / 1000)} seconds. Ctrl+C stops the relay.`);
+    await delay(Math.min(remaining, 2_147_483_647));
+  }
   for (;;) {
-    try { await verifyBot(telegram); break; }
+    try { requireTopics(await inspectBot(telegram, config.botId), !!config.botSetup); break; }
     catch (error) {
       if (!(error instanceof TelegramError) || !(error.status === 0 || error.status === 429 || error.status >= 500)) throw error;
       const seconds = error.status === 429 ? Math.max(3, error.retryAfter ?? 0) : 3;
@@ -156,6 +128,18 @@ async function start(args: string[]): Promise<void> {
   }
   const { State } = await import('./state.js');
   const state = new State(home);
+  try {
+    // A concurrent bot configure could have completed between preflight and acquiring relay.lock.
+    const current = readConfig(home);
+    if (botSetupDeadline(home, current) > Date.now()) throw new Error('Telegram requested a pause during startup. Restart to wait for the remaining time.');
+    if (current.ownerId !== config.ownerId || current.botId !== config.botId || current.botSetup?.pending ||
+        !!current.botSetup !== !!config.botSetup || readBotToken(home) !== token) throw new Error('Pairing changed during startup. Restart the relay.');
+    if (config.botSetup?.pairingUpdateId !== undefined) {
+      if (state.offset() === undefined) state.advance(config.botSetup.pairingUpdateId);
+      updateConfig(home, saved => { if (saved.botSetup) delete saved.botSetup.pairingUpdateId; });
+      delete config.botSetup.pairingUpdateId;
+    }
+  } catch (error) { state.close(); throw error; }
   const outbox = new Outbox(state, telegram, config, 1100);
   const drafts = new Drafts(telegram, config.ownerId);
   const files = new Files(home);
@@ -352,6 +336,10 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const command = ['--codex-bin', '--codex-auto', '--no-update-check'].includes(args[0] ?? '') ? 'start' : args[0] ?? 'start';
   if (command === 'setup') return setup(args);
+  if (command === 'bot') {
+    if (args.length !== 2 || args[1] !== 'configure') throw new Error('Usage: bot configure');
+    return configureBot(dataDirectory());
+  }
   if (command === 'doctor') return doctor(args);
   if (command === 'start') return start(args);
   if (command === 'send-file') return sendFile(args);
@@ -441,7 +429,7 @@ async function main(): Promise<void> {
     console.log('Project added. Restart the relay to apply.'); return;
   }
   if (command !== 'help' && command !== '--help' && command !== '-h') throw new Error('Unknown command. Run with --help.');
-  console.log('Codex Telegram Relay\n\nsetup                 Pair your own bot and select existing CLI projects\nsetup --scope all     Explicitly connect all interactive sessions and future projects\nstart                 Relay events and replies through private project topics\ndoctor                Check local queues, Codex and Telegram without sending messages\ndoctor --redact       Omit local paths, session details and bot identity\nprojects add PATH     Add a project to selected mode (restart afterwards)\nsessions scope        Show the local discovery mode\nsessions scope all    Automatically include new projects (restart afterwards)\nsessions scope selected  Limit discovery to selected projects (restart afterwards)\nsessions ignore ID    Stop relaying one session (restart afterwards)\nsessions unignore ID  Re-enable an existing session (restart afterwards)\n\nRequires Node.js 22.13+, Codex CLI with app-server proxy, and a running Codex session.\nSetup defaults to automatic Codex selection (managed current, then PATH). Existing installations keep their saved executable.\nStart and doctor accept --codex-auto to opt into automatic selection, or --codex-bin /absolute/path/to/native/codex[.exe] for a fixed executable. Doctor never saves selection changes.\nUse doctor --check-codex-update for an optional public stable-version lookup; it never installs updates.\nConfiguration: ' + dataDirectory());
+  console.log('Codex Telegram Relay\n\nsetup                 Pair and configure a dedicated bot for selected projects\nbot configure         Verify and repair bot settings locally (stop the relay first)\nsetup --scope all     Explicitly connect all interactive sessions and future projects\nstart                 Relay events and replies through private project topics\ndoctor                Check local queues, Codex and Telegram without sending messages\ndoctor --redact       Omit local paths, session details and bot identity\nprojects add PATH     Add a project to selected mode (restart afterwards)\nsessions scope        Show the local discovery mode\nsessions scope all    Automatically include new projects (restart afterwards)\nsessions scope selected  Limit discovery to selected projects (restart afterwards)\nsessions ignore ID    Stop relaying one session (restart afterwards)\nsessions unignore ID  Re-enable an existing session (restart afterwards)\n\nRequires Node.js 22.13+, Codex CLI with app-server proxy, and a running Codex session.\nSetup defaults to automatic Codex selection (managed current, then PATH). Existing installations keep their saved executable.\nStart and doctor accept --codex-auto to opt into automatic selection, or --codex-bin /absolute/path/to/native/codex[.exe] for a fixed executable. Doctor never saves selection changes.\nUse doctor --check-codex-update for an optional public stable-version lookup; it never installs updates.\nConfiguration: ' + dataDirectory());
   console.log('\nFile export (local opt-in):\nfiles enable|disable   Allow or revoke outgoing files for this installation\nfiles                 Show export setting\nsend-file PATH        Send one project file to its session topic\n  --session ID        Exact ID or unique prefix (default: CODEX_THREAD_ID, then unique project)\n  --as document       Preserve any file as a document; auto sends MP4 as video\n  --caption TEXT      Optional literal caption\n  --request-id ID     Stable caller ID; reuse it for the same attempt\n  --no-wait           Return queued receipt immediately\nfiles status ID       Inspect durable result; uncertain uploads are never auto-replayed');
   console.log('\nNew sessions work out of the box. Optional customization (restart afterwards):\nnew                         Show effective creation locations\nnew enable --project PATH   Add a project for /new\nnew enable --scratch-root PATH  Override the conversations directory\nnew disable                 Disable new creation, preserving existing conversations');
   console.log('\nStartup updates: interactive Git installations offer Update now? [Y/n].\nBackground launches only show update notices; installation requires terminal consent.\nstart --no-update-check      Skip the release check and prompt for this launch');

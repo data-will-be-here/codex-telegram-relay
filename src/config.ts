@@ -1,15 +1,17 @@
-import { accessSync, chmodSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
-import { object, string } from './types.js';
+import { integer, object, string } from './types.js';
 
 export interface Config {
   version: 1;
   ownerId: number;
+  botId?: number;
+  botSetup?: { version: 1; pending: boolean; pairingUpdateId?: number; retryAt?: number };
   roots: string[];
   codexBinary: string;
   /** Missing selection retains legacy pinned-path and missing-file recovery behavior. */
@@ -63,7 +65,7 @@ $privateSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
 $privateRoot = $env:CODEX_RELAY_PRIVATE_DIRECTORY
 $privateStage = 'inventory'
 $privateTargets = @($privateRoot)
-foreach ($privateName in @('config.json','config.lock','bot.token','state.sqlite','state.sqlite-wal','state.sqlite-shm','relay.lock')) {
+foreach ($privateName in @('config.json','config.lock','bot.token','bot-setup.retry','state.sqlite','state.sqlite-wal','state.sqlite-shm','relay.lock')) {
   $privateFile = Join-Path $privateRoot $privateName
   if (Test-Path -LiteralPath $privateFile) { $privateTargets += $privateFile }
 }
@@ -141,6 +143,27 @@ function parseConfig(home: string, text: string): Config {
   }
   if (raw.outgoingFiles !== undefined && typeof raw.outgoingFiles !== 'boolean') throw new Error('Invalid outgoing file setting.');
   const config: Config = { version: 1, ownerId: Number(raw.ownerId), roots: raw.roots as string[], codexBinary: string(raw.codexBinary) };
+  if (raw.botId !== undefined) {
+    const botId = integer(raw.botId);
+    if (botId === undefined || botId <= 0) throw new Error('Invalid bot ID in configuration.');
+    config.botId = botId;
+  }
+  if (raw.botSetup !== undefined) {
+    const setup = object(raw.botSetup);
+    if (config.botId === undefined || setup.version !== 1 || typeof setup.pending !== 'boolean') throw new Error('Invalid bot setup in configuration.');
+    config.botSetup = { version: 1, pending: setup.pending };
+    if (setup.pairingUpdateId !== undefined) {
+      const id = integer(setup.pairingUpdateId);
+      // The next polling offset must still be a safe integer.
+      if (id === undefined || id < 0 || id >= Number.MAX_SAFE_INTEGER) throw new Error('Invalid bot pairing update ID.');
+      config.botSetup.pairingUpdateId = id;
+    }
+    if (setup.retryAt !== undefined) {
+      const retryAt = integer(setup.retryAt);
+      if (retryAt === undefined || retryAt < 0) throw new Error('Invalid bot setup retry time.');
+      config.botSetup.retryAt = retryAt;
+    }
+  }
   if (raw.codexSelection !== undefined) {
     const selection = object(raw.codexSelection);
     if (selection.mode === 'fixed' && selection.source === undefined) config.codexSelection = { mode: 'fixed' };
@@ -245,6 +268,20 @@ function atomicWrite(home: string, name: string, value: string): void {
   }
 }
 
+/** A 429 can arrive before an owner exists. Keep only the deadline, never the unpaired token. */
+export function savePrePairingPause(home: string, retryAt: number): void {
+  atomicWrite(home, 'bot-setup.retry', String(retryAt));
+}
+
+export function botSetupDeadline(home: string, config?: Config): number {
+  if (config?.botSetup) return config.botSetup.retryAt ?? 0;
+  const file = join(home, 'bot-setup.retry');
+  if (!existsSync(file)) return 0;
+  const saved = Number(privateRead(file, 32));
+  if (!Number.isSafeInteger(saved) || saved < 0) throw new Error('Invalid bot setup retry time.');
+  return saved;
+}
+
 function serializeConfig(home: string, config: Config | Record<string, unknown>): string {
   const text = JSON.stringify(config, null, 2) + '\n';
   if (Buffer.byteLength(text) > 64 * 1024) throw new Error('Configuration exceeds the 64 KiB limit.');
@@ -252,11 +289,23 @@ function serializeConfig(home: string, config: Config | Record<string, unknown>)
   return text;
 }
 
+/** Check before polling and again under config.lock. Never attach a new owner to old deliveries. */
+export function assertFreshSetup(home: string): void {
+  const directory = lstatSync(home, { throwIfNoEntry: false });
+  if (!directory) return;
+  if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error('Relay data directory must be a real directory, not a link.');
+  const names = readdirSync(home).map(name => name.toLowerCase());
+  if (names.includes('config.json')) throw new Error('Configuration already exists. Use projects add PATH for a project or stop the relay and run npm start -- bot configure to finish bot setup.');
+  if (names.some(name => name === 'bot.token' || name.startsWith('state.sqlite'))) {
+    throw new Error('Existing relay data found without its configuration. Restore the complete profile or choose a separate directory for setup.');
+  }
+}
+
 /** Initial pairing only. A second setup must not replace a completed pairing. */
 export function saveConfig(home: string, config: Config, token?: string): void {
   withConfigLock(home, () => {
     checkPrivateTarget(join(home, 'config.json'));
-    if (configExists(home)) throw new Error('Configuration already exists.');
+    assertFreshSetup(home);
     checkPrivateTarget(join(home, 'bot.token'));
     protectWindowsDirectory(home);
     const text = serializeConfig(home, config);
@@ -276,6 +325,7 @@ export function updateConfig(home: string, mutate: (current: Config) => void): C
     const current = structuredClone(before);
     mutate(current);
     if (before.ownerId !== current.ownerId) throw new Error('Local preferences cannot change the paired owner.');
+    if (before.botId !== undefined && before.botId !== current.botId) throw new Error('Local preferences cannot change the paired bot.');
     // Keep unknown fields and leave computed defaults implicit until that setting actually changes.
     const stored = object(JSON.parse(text));
     const keys = new Set([...Object.keys(before), ...Object.keys(current)] as (keyof Config)[]);

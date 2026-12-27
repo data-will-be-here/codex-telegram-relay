@@ -14,7 +14,10 @@ interface Scenario {
   badToken?: boolean;
   badConfig?: boolean;
   rejectBot?: boolean;
-  webhook?: string;
+  botId?: number;
+  pending?: boolean;
+  bot?: Record<string, unknown>;
+  webhook?: unknown;
   state?: 'legacy' | 'stored' | 'expired' | 'corrupt';
 }
 
@@ -27,7 +30,9 @@ function diagnose(options: Scenario = {}) {
     const proxy = pathToFileURL(resolve('test/fake-proxy.mjs'));
     if (options.discovery) proxy.searchParams.set('discovery', options.discovery);
     writeFileSync(join(temp.dir, 'app-server'), `await import(${JSON.stringify(proxy.href)});`);
-    const config = options.badConfig ? 'PRIVATE_CONFIG_MARKER' : JSON.stringify({ version: 1, ownerId: 987654321, roots: [temp.dir], codexSelection: { mode: 'fixed' },
+    const config = options.badConfig ? 'PRIVATE_CONFIG_MARKER' : JSON.stringify({ version: 1, ownerId: 987654321, botId: options.botId,
+      botSetup: options.pending === undefined ? undefined : { version: 1, pending: options.pending },
+      roots: [temp.dir], codexSelection: { mode: 'fixed' },
       codexBinary: options.missingCodex ? join(temp.dir, 'missing.exe') : process.execPath });
     const token = options.badToken ? 'INVALID_PRIVATE_TOKEN' : '123456789:synthetic-test-token-no-external-access';
     writeFileSync(join(home, 'config.json'), config, { mode: 0o600 });
@@ -63,13 +68,15 @@ function diagnose(options: Scenario = {}) {
     } else if (options.state === 'corrupt') writeFileSync(file, 'PRIVATE_DB_MARKER');
     const files = readdirSync(home).sort();
     const before = options.state && readFileSync(file);
+    const bot = { id: 123456789, is_bot: true, username: 'private_bot', has_topics_enabled: true,
+      allows_users_to_create_topics: false, can_join_groups: false, has_topic_sidebar: false, ...options.bot };
     const preload = join(temp.dir, 'telegram.mjs');
     writeFileSync(preload, `import { appendFileSync } from 'node:fs';
 globalThis.fetch = async input => {
   const method = new URL(String(input)).pathname.split('/').at(-1);
   appendFileSync(${JSON.stringify(trace)}, method + '\\n');
   if (${!!options.rejectBot} && method === 'getMe') return Response.json({ ok: false, error_code: 401, description: 'PRIVATE_REMOTE_ERROR' }, { status: 401 });
-  const result = method === 'getMe' ? { is_bot: true, has_topics_enabled: true, username: 'private_bot' } : { url: ${JSON.stringify(options.webhook ?? '')} };
+  const result = method === 'getMe' ? ${JSON.stringify(bot)} : { url: ${JSON.stringify(options.webhook ?? '')} };
   return Response.json({ ok: true, result });
 };`);
     const child = spawnSync(process.execPath, ['--no-warnings', '--import', pathToFileURL(preload).href, resolve('dist/src/cli.js'), 'doctor', ...(options.args ?? [])],
@@ -94,10 +101,85 @@ test('doctor checks Bot API and webhook even when the fixed Codex binary is miss
   assert.match(result.output, /Webhook: OK/u);
 });
 
-test('doctor verifies Codex when the local bot token is invalid and skips unauthorized API calls', () => {
-  const result = diagnose({ badToken: true });
+test('doctor rejects a different bot without disclosing either identity and still checks the webhook and Codex', () => {
+  const result = diagnose({ args: ['--redact'], botId: 123456789, bot: { id: 234567890 } });
+  assert.equal(result.exit, 1, result.output);
+  assert.deepEqual(result.calls, ['getMe', 'getWebhookInfo']);
+  assert.match(result.output, /Bot identity: FAILED.*different bot/u);
+  assert.match(result.output, /Webhook: OK/u);
+  assert.match(result.output, /Native shared-daemon connection: OK/u);
+  assert.doesNotMatch(result.output, /123456789|234567890|987654321|private_bot/u);
+});
+
+test('doctor verifies the relay profile without polling, changing settings or assuming access restrictions', () => {
+  const result = diagnose({ args: ['--redact'], botId: 123456789, pending: false });
+  assert.equal(result.exit, 0, result.output);
+  assert.deepEqual(result.calls, ['getMe', 'getWebhookInfo']);
+  assert.match(result.output, /Bot identity: OK/u);
+  assert.match(result.output, /Private topics: OK.*enabled/u);
+  assert.match(result.output, /User topic creation and deletion: OK.*disabled/u);
+  assert.match(result.output, /Joining groups: OK.*disabled/u);
+  assert.match(result.output, /Topic sidebar: OK.*disabled/u);
+  assert.match(result.output, /not verifiable with this bot token.*Restrict Bot Usage.*exceptions list.*@BotFather/u);
+  assert.doesNotMatch(result.output, /WARNING|FAILED|123456789|987654321|private_bot/u);
+});
+
+test('doctor reports incomplete setup even when Telegram already shows the intended settings', () => {
+  const result = diagnose({ botId: 123456789, pending: true });
+  assert.equal(result.exit, 1, result.output);
+  assert.deepEqual(result.calls, ['getMe', 'getWebhookInfo']);
+  assert.match(result.output, /Bot setup: FAILED.*pending/u);
+  assert.match(result.output, /npm start -- bot configure/u);
+  assert.match(result.output, /Private topics: OK/u);
+  assert.match(result.output, /Webhook: OK/u);
+});
+
+test('doctor treats missing and differing settings as warnings for legacy profiles with private topics', () => {
+  const result = diagnose({ bot: { allows_users_to_create_topics: true, can_join_groups: true, has_topic_sidebar: undefined } });
+  assert.equal(result.exit, 0, result.output);
+  assert.deepEqual(result.calls, ['getMe', 'getWebhookInfo']);
+  assert.match(result.output, /Bot identity: WARNING.*no saved bot ID/u);
+  assert.match(result.output, /User topic creation and deletion: WARNING.*enabled/u);
+  assert.match(result.output, /Joining groups: WARNING.*enabled/u);
+  assert.match(result.output, /Topic sidebar: WARNING.*unverified/u);
+});
+
+for (const allowed of [true, undefined]) test(`doctor requires a verified topic restriction for the relay profile (reported ${allowed})`, () => {
+  const result = diagnose({ botId: 123456789, pending: false, bot: { allows_users_to_create_topics: allowed } });
+  assert.equal(result.exit, 1, result.output);
+  assert.deepEqual(result.calls, ['getMe', 'getWebhookInfo']);
+  assert.match(result.output, /User topic creation and deletion: FAILED/u);
+  assert.match(result.output, /npm start -- bot configure/u);
+});
+
+test('doctor only warns about groups and sidebar settings for the relay profile', () => {
+  const result = diagnose({ botId: 123456789, pending: false, bot: { can_join_groups: undefined, has_topic_sidebar: true } });
+  assert.equal(result.exit, 0, result.output);
+  assert.match(result.output, /Joining groups: WARNING.*unverified/u);
+  assert.match(result.output, /Topic sidebar: WARNING.*enabled/u);
+});
+
+for (const enabled of [false, undefined]) test(`doctor requires verified private topics on a legacy installation (reported ${enabled})`, () => {
+  const result = diagnose({ bot: { has_topics_enabled: enabled } });
+  assert.equal(result.exit, 1, result.output);
+  assert.match(result.output, enabled === false ? /Private topics: FAILED.*disabled/u : /Private topics: FAILED.*unverified/u);
+  assert.match(result.output, /npm start -- bot configure/u);
+});
+
+test('doctor rejects malformed bot and webhook responses independently and hides their contents', () => {
+  const result = diagnose({ args: ['--redact'], bot: { id: 'PRIVATE_INVALID_ID' }, webhook: { url: 'PRIVATE_URL' } });
+  assert.equal(result.exit, 1, result.output);
+  assert.deepEqual(result.calls, ['getMe', 'getWebhookInfo']);
+  assert.match(result.output, /Bot API: FAILED.*getMe/u);
+  assert.match(result.output, /Webhook: FAILED.*getWebhookInfo/u);
+  assert.doesNotMatch(result.output, /PRIVATE_|private_bot/u);
+});
+
+test('doctor verifies Codex and reports pending setup with an invalid local token, skipping unauthorized API calls', () => {
+  const result = diagnose({ badToken: true, botId: 123456789, pending: true });
   assert.equal(result.exit, 1, result.output);
   assert.deepEqual(result.calls, []);
+  assert.match(result.output, /Bot setup: FAILED.*pending/u);
   assert.match(result.output, /Native shared-daemon connection: OK/u);
   assert.match(result.output, /Bot API: (?:FAILED|not checked).*token/iu);
 });

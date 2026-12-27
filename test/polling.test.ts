@@ -7,7 +7,8 @@ import { pathToFileURL } from 'node:url';
 import { temporary } from './helpers.js';
 
 interface StartupFailure { method: 'getMe' | 'getWebhookInfo'; statuses: number[]; retryAfter?: number; }
-async function runPolling(fatalCode?: number, startup?: StartupFailure, failJournal = false): Promise<{ exit: number | null; starts: number; output: string; checks: number[] }> {
+async function runPolling(fatalCode?: number, startup?: StartupFailure, failJournal = false,
+  pairing?: 'mismatch' | 'pending' | 'new' | 'drift'): Promise<{ exit: number | null; starts: number; output: string; checks: number[] }> {
   const temp = temporary();
   try {
     const home = join(temp.dir, 'private'); mkdirSync(home, { mode: 0o700 });
@@ -18,7 +19,9 @@ async function runPolling(fatalCode?: number, startup?: StartupFailure, failJour
 appendFileSync(${JSON.stringify(trace)}, 'started\\n');
 await import(${JSON.stringify(pathToFileURL(resolve('test/fake-proxy.mjs')).href)});
 `);
-    writeFileSync(join(home, 'config.json'), JSON.stringify({ version: 1, ownerId: 42, roots: [temp.dir], codexBinary: process.execPath }), { mode: 0o600 });
+    const profile = pairing ? { botId: pairing === 'mismatch' ? 100 : 12345,
+      botSetup: { version: 1, pending: pairing === 'pending', pairingUpdateId: 6 } } : {};
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ version: 1, ownerId: 42, roots: [temp.dir], codexBinary: process.execPath, ...profile }), { mode: 0o600 });
     writeFileSync(join(home, 'bot.token'), '123456789:synthetic-test-token-no-external-access', { mode: 0o600 });
     const preload = join(temp.dir, 'telegram-fixture.mjs');
     writeFileSync(preload, `import { appendFileSync } from 'node:fs';
@@ -36,7 +39,9 @@ globalThis.fetch = async (input, options) => {
     if (status) return new Response(JSON.stringify({ ok: false, error_code: status, description: 'Synthetic startup rejection', parameters: { retry_after: startup.retryAfter } }), { status });
   }
   let result = true;
-  if (method === 'getMe') result = { is_bot: true, has_topics_enabled: true, username: 'synthetic_relay' };
+  if (method === 'getMe') result = { id: 12345, is_bot: true, has_topics_enabled: true, username: 'synthetic_relay',
+    ...${JSON.stringify(pairing ? { allows_users_to_create_topics: pairing === 'drift' } : {})} };
+  if (method === 'setMySettings') appendFileSync(${JSON.stringify(startupTrace)}, '-1\\n');
   if (method === 'getWebhookInfo') result = { url: '' };
   if (method === 'getMyCommands') result = [];
   if (method === 'createForumTopic') result = { message_thread_id: ++topic };
@@ -78,6 +83,20 @@ globalThis.fetch = async (input, options) => {
       checks: existsSync(startupTrace) ? readFileSync(startupTrace, 'utf8').trim().split('\n').map(line => Number(JSON.parse(line))) : [] };
   } finally { temp.close(); }
 }
+
+test('new pairing skips only the accepted challenge and preserves subsequent commands through a journal failure', async () => {
+  const result = await runPolling(undefined, undefined, true, 'new');
+  assert.equal(result.exit, 0, result.output);
+  assert.deepEqual(result.checks, [7, 8, 10]);
+});
+
+for (const problem of ['mismatch', 'pending', 'drift'] as const) test(`start rejects ${problem} before polling or connecting and never rewrites settings`, async () => {
+  const result = await runPolling(undefined, undefined, true, problem);
+  assert.equal(result.exit, 1, result.output);
+  assert.equal(result.starts, 0);
+  assert.deepEqual(result.checks, []);
+  assert.match(result.output, problem === 'mismatch' ? /identity mismatch/iu : /bot configure/iu);
+});
 
 test('polling never acknowledges a failed journal insert by accepting a later update in the batch', async () => {
   const result = await runPolling(undefined, undefined, true);
