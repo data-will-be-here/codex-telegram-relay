@@ -186,7 +186,7 @@ export class Topics {
     const id = threadId;
     const reason = op.status === 'uncertain' ? 'Telegram may have created its topic, but the response was not confirmed. Automatic creation is paused to avoid duplicates.' : 'Telegram returned a topic creation error. Check whether the topic appeared before retrying. The saved Codex session has not been replaced.';
     const token = op.attempt.replaceAll('-', '');
-    return { text: `${op.title}\n\n${reason}${op.error ? '\n' + op.error : ''}\nChoose an action below.\nManual recovery: create/open an empty topic and send /bind ${id}; /repair ${id} retries only topic creation.`,
+    return { text: `${op.title}\n\n${reason}${op.error ? '\n' + op.error : ''}\nChoose an action below.\nIf the topic appeared, open it and send /bind ${id}. If it did not appear, use /repair ${id} to retry topic creation.`,
       markup: { inline_keyboard: [
         [{ text: 'Topic appeared — bind', callback_data: `recover:${token}:b` }],
         [{ text: 'Topic did not appear — create again', callback_data: `recover:${token}:r` }],

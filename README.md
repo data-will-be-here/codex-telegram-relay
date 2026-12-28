@@ -35,7 +35,7 @@ Install Codex Telegram Relay on my computer: https://github.com/data-will-be-her
 Follow the README's "Agent-assisted installation" instructions. Before pairing or starting the relay, explain the remote-control risk and recommend the Telegram account/device protections in that workflow. Explain automatic discovery versus selected projects and ask which mode I want before configuring it. Complete local installation and help me pair my own Telegram bot. If the installed release supports file exports, offer to help add artifact-delivery instructions to my AGENTS.md. I will enter the token locally with hidden input; do not ask me to paste it into this chat.
 ```
 
-[Public preview v0.1.26](https://github.com/data-will-be-here/codex-telegram-relay/releases/tag/v0.1.26) adds **Continue** after a broken Codex response stream. Review MCP confirmations in Telegram and bring back a pending card with `/approvals`. New installations use Classic. Existing view preferences are preserved.
+[Public preview v0.1.27](https://github.com/data-will-be-here/codex-telegram-relay/releases/tag/v0.1.27) adds [automatic bot setup](#automatic-bot-setup). Confirm a one-time link in Telegram and the relay configures private topics. Existing installations keep their pairing and settings.
 
 `main` is the release branch; ongoing development and contribution PRs use `dev`. Install a version tag as shown below for a reproducible release.
 
@@ -76,7 +76,7 @@ This remains a public preview. Native transport, completion, questions, live ste
 
 - Node.js **22.13 or newer**; Node 24 LTS is recommended. Node 22 prints an experimental SQLite warning.
 - A current, authenticated Codex CLI exposing `codex app-server proxy`, with a normal session already running. Send its first prompt before setup: an empty window has no resumable history yet.
-- A dedicated bot created through [@BotFather](https://t.me/BotFather), with **private-chat topics enabled**.
+- One dedicated bot created through [@BotFather](https://t.me/BotFather). The relay can enable private topics during setup.
 - Your computer stays on and connected to the internet while you use the relay.
 
 Install from the GitHub source release. No npm registry package is published.
@@ -86,7 +86,7 @@ Install from the GitHub source release. No npm registry package is published.
 > **Account security:** This bot is remote control of Codex. Anyone controlling your paired Telegram account can act within the connected sessions' permissions and may obtain readable files or their contents. Protect the account, bot token and computer/server. Enable Telegram's cloud password (Two-Step Verification), an app passcode with auto-lock, and a device screen lock; review active sessions. The cloud password protects new logins, not an already unlocked session. See the [security guidance](SECURITY.md#protect-the-account-you-pair).
 
 ```sh
-git clone --branch v0.1.26 https://github.com/data-will-be-here/codex-telegram-relay.git
+git clone --branch v0.1.27 https://github.com/data-will-be-here/codex-telegram-relay.git
 cd codex-telegram-relay
 npm ci
 npm start -- doctor
@@ -96,7 +96,9 @@ npm start
 
 Since v0.1.19, `npm start` starts the relay directly. Use `npm start -- --help` for help or `npm start -- --codex-bin /absolute/path/to/native/codex` to select its executable. The explicit `npm start -- start` remains supported.
 
-`npm ci` builds the TypeScript CLI. Setup asks you to select projects from your currently loaded Codex sessions, reads the bot token **without echoing it**, and prints a random pairing code. Send the displayed `/start CODE` to your bot in a **private** chat. The relay binds to the sender's numeric Telegram ID. Never paste a token into an issue, AI conversation or command argument.
+`npm ci` builds the TypeScript CLI. For a new installation, select projects in `setup` and enter the bot token at the **hidden local prompt**. Check the bot and [proposed settings](#automatic-bot-setup) before pressing Enter. Open the one-time link and tap **Start** in the bot’s private chat within five minutes, or send the displayed `/start CODE`. The relay pairs with the sender’s numeric Telegram ID. Keep the link and code private. Never paste the token into an issue, AI conversation or command argument.
+
+**Optional owner-only access in Telegram.** Open your bot's settings in [@BotFather](https://t.me/BotFather). If **Restrict Bot Usage** is available, enable it and check that the list of additional users is empty. The bot's own token cannot read or change this restriction. Pair from the account that owns the bot if you enable it.
 
 Once running, the relay automatically creates a topic for each eligible session in your selected projects. Type in that topic to talk to its Codex session. Stop with Ctrl+C: the existing Codex daemon and its work keep running.
 
@@ -115,9 +117,38 @@ codex-telegram-relay setup
 codex-telegram-relay start
 ```
 
+### Automatic bot setup
+
+Already paired? Skip `setup` when upgrading. Run `npm start -- doctor` to check your existing bot.
+
+1. Run `npm start -- setup`, choose your projects and enter the token at the hidden prompt. Check the displayed bot and proposed changes. These settings apply to the entire bot. Press Enter to start polling only if the bot is dedicated to this relay. Type `cancel` to stop before polling.
+2. Open the one-time link and tap **Start**, or send the displayed `/start CODE` in the bot's private chat. The code expires after five minutes. Keep both the link and code private. This confirms pairing and the displayed settings.
+3. Setup saves the owner and bot IDs locally before changing Telegram settings. It compares [getMe](https://core.telegram.org/bots/api#getme) with the targets below, applies differences via [setMySettings](https://core.telegram.org/bots/api#setmysettings) and reads back the result. Check the settings, command menu and welcome message results separately.
+
+| Bot setting | Target | Effect |
+|---|---|---|
+| `has_topics_enabled` | `true` | Enable private topics. Required for new setups. |
+| `allows_users_to_create_topics` | `false` | Only the bot creates and deletes topics. Required for new setups. |
+| `can_join_groups` | `false` | Prevent people from adding the bot to groups. A mismatch triggers a warning. |
+| `has_topic_sidebar` | `false` | Turn off the topic sidebar. A mismatch triggers a warning. |
+
+When enabling topics, setup sends both topic settings together. It skips optional fields Telegram omits. Matching settings require no write.
+
+**To finish or repair setup**, stop the relay before running `npm start -- bot configure`. This command checks the saved bot again and applies any necessary changes. If automatic configuration is unavailable, adjust the settings in BotFather and run the command again. Keep your pairing and database.
+
+Older installations can keep running without a saved bot ID. The first `bot configure` asks you to verify the displayed bot and type **its numeric bot ID** in the local terminal. If the token identifies a different bot, **do not start the relay**. Restore access to the original bot first.
+
+If Telegram asks setup to wait, respect the displayed interval. Before pairing, only the deadline is saved in the local profile. No unpaired token is kept.
+
+`npm start` checks the bot and synchronizes the paired owner's commands separately. It leaves BotFather settings unchanged. To test buttons, open `/permissions` in a connected topic and tap **Close** without selecting a mode. Only a client check confirms this works. The relay leaves `callback_query_mode` unchanged.
+
+If menu buttons fail on a bot previously configured for inline callbacks, explicitly restore `callback_query_mode` to `default` through [setMySettings](https://core.telegram.org/bots/api#setmysettings) in a trusted local client and repeat the button check. Keep the token out of shared URLs, command history and logs. The bot cannot read this mode through `getMe`.
+
 ### Upgrade an existing installation
 
-**Before upgrading to v0.1.26, stop the relay and back up its complete private state directory** (including SQLite sidecar files, configuration and pairing). Keep that backup private. Keep the CLI and worker on the same version. Version 0.1.26 records one-use continuation buttons, delivery cooldowns and file export permissions in the private SQLite database. It preserves saved choices and pending file changes. State introduced in v0.1.21 stores per-turn task labels and persists review/settings screen plans alongside widget/table/file delivery progress, status snapshots and new-session/reset state. **In-place downgrade to v0.1.19 or older is unsupported even after queues drain**: old code cannot use the upgraded database layout. Do not use an older release to handle pending v0.1.22 screen deliveries, approval Details or pin jobs. For rollback, stop every relay process and restore a compatible pre-upgrade backup; restoring it does not undo later Telegram/Codex actions, so reconcile post-backup deliveries and sessions before restarting. Prefer a forward fix if newer state must be preserved.
+**Before upgrading to v0.1.27, stop the relay and back up its complete private state directory** (including SQLite sidecar files, configuration and pairing). Keep that backup private. Keep the CLI and worker on the same version. A warning about a missing bot ID is expected for older profiles. Running `bot configure` is optional for an existing working pairing.
+
+Since v0.1.26 the relay records one-use continuation buttons, delivery cooldowns and file export permissions in the private SQLite database. It preserves saved choices and pending file changes. State introduced in v0.1.21 stores per-turn task labels and persists review/settings screen plans alongside widget/table/file delivery progress, status snapshots and new-session/reset state. **In-place downgrade to v0.1.19 or older is unsupported even after queues drain**: old code cannot use the upgraded database layout. Do not use an older release to handle pending v0.1.22 screen deliveries, approval Details or pin jobs. For rollback, stop every relay process and restore a compatible pre-upgrade backup; restoring it does not undo later Telegram/Codex actions, so reconcile post-backup deliveries and sessions before restarting. Prefer a forward fix if newer state must be preserved.
 
 Since v0.1.20, newly opened sessions wait for their first local Codex message before the relay creates a topic. Existing saved topics explain this waiting state instead of reporting a connection failure. Readiness is retried automatically without submitting or replaying instructions.
 
@@ -154,8 +185,8 @@ When installing this repository for a user, follow this workflow whether they su
    - **Automatic (`all`)**: connects all eligible loaded interactive terminal/IDE sessions, including future projects, approximately every five seconds. Older interactive sessions retained by the daemon can also appear. Ignored sessions remain excluded. Subagents get no separate topics; in v0.1.17, their supported approvals can reach the attached root's topic.
    - **Selected projects (`selected`)**: connects sessions only inside locally chosen project directories; adding another project requires `projects add PATH` and a relay restart. Recommend automatic when the user wants every new project to appear; selected when they want a limited scope.
    Wait for their answer before pairing or changing session scope. This choice is separate from `/mode all|compact`, which controls how many assistant messages are delivered.
-3. Read the release version in this README and install its version tag into a new local directory, using the clone command above. Run `npm ci` followed by `npm start -- doctor`. Report the installed version and commit. `main` contains release documentation; `dev` is for development and is not the installation source. Preserve any existing checkout changes and private relay state; do not reinstall by deleting configuration.
-4. Help the user create a dedicated bot in @BotFather and enable private-chat topics. For a fresh installation, run `npm start -- setup --scope all` or `npm start -- setup --scope selected` according to their answer. If your terminal cannot accept private interactive input, have the user run that command in their own terminal. The token must be entered only into the hidden local prompt: never request it in chat, command arguments, environment variables or logs. The user sends the displayed `/start CODE` to their bot in a private chat; pairing must finish successfully.
+3. Use the release tag in this README for a standard installation. Clone it into a new local directory using the command above. Run `npm ci` followed by `npm start -- doctor`. Report the installed version and commit. Use `dev` only if the user explicitly requests a development build. Preserve existing checkout changes and private relay state.
+4. Help the user create one dedicated bot through @BotFather. Explain the [bot-wide changes](#automatic-bot-setup) and how to limit access with **Restrict Bot Usage** in BotFather. For a fresh installation, run `npm start -- setup --scope all` or `npm start -- setup --scope selected` according to their answer. If your terminal cannot accept private input, have the user run the command in their own terminal. The user enters the token at the hidden prompt, checks the bot, presses Enter and confirms the pairing in Telegram via the link or `/start CODE`. Keep the token, code and link out of chat with the agent, command arguments, environment variables and logs. Verify that setup finished before starting the relay.
 5. For an already paired installation, skip setup. Run `npm start -- sessions scope all` or `npm start -- sessions scope selected` after their choice; selected mode needs at least one root added with `npm start -- projects add /absolute/path`. Keep the token, owner, ignored IDs and topic bindings intact.
 6. Start one foreground relay with `npm start`, or ask the user to restart their already running relay. Keep the process running; do not create an unattended service without a separate request. Confirm the startup discovery mode, matching `/status`, and a topic for an eligible session. In automatic mode, ask the user to open a session in a new project, send its first prompt and check its topic appears. If a real bot check is pending, report it as pending rather than claiming success.
 
@@ -247,8 +278,8 @@ Setup and each relay start synchronize the English command menu with `setMyComma
 | `/limits` | Show fresh account limits and reset times (v0.1.20) |
 | `/mode`, `/mode all`, `/mode compact` | Show or change the assistant-message detail for all sessions; no restart required |
 | `/stream`, `/stream on`, `/stream off` | Show or change live answer previews for all sessions; no restart required |
-| `/bind SESSION_ID` | Recover uncertain creation, or retry attachment in the session's saved topic |
-| `/repair SESSION_ID` | Explicitly retry a failed/uncertain topic creation after checking whether a topic appeared |
+| `/bind SESSION_ID` | Send inside the existing topic to recover its binding or retry attachment |
+| `/repair SESSION_ID` | Retry topic creation only after checking that the topic did not appear |
 | `/questions` | Redisplay pending question cards with answer buttons and free-text input |
 | `/approvals` | Restore pending approval cards in this topic without submitting a decision |
 | `/model` | Choose this session's model, reasoning effort and speed |
@@ -425,7 +456,7 @@ An explicit `--codex-bin PATH` selects fixed mode. A failed fixed choice does no
 
 `npm start -- doctor --check-codex-update` optionally reads the official public stable-version metadata. Normal startup and reconnect do not check or install Codex updates, change `CODEX_HOME`, or restart the shared daemon. CI checks both the pinned baseline and a separately resolved current stable installation/proxy command; this smoke test is not a full Telegram acceptance test.
 
-**Local diagnostics.** After setup says “Pairing saved locally”, the bot is paired even if Telegram did not confirm the welcome message. Check the chat, run `npm start -- doctor`, then use `npm start`. No second setup is needed.
+**Local diagnostics.** After setup says “Pairing saved locally”, the bot is paired even if Telegram did not confirm the welcome message. Check the chat and run `npm start -- doctor`. [Finish any incomplete bot configuration](#automatic-bot-setup) before running `npm start`. No second setup is needed.
 
 Doctor checks the Codex connection and Telegram independently. It reports private-topic support, webhook status, pending work, uncertain outcomes and operations still marked in progress. Before repeating an operation with no confirmed outcome, check Telegram and Codex. A saved topic in `/sessions` can be disconnected or paused. The status beside it explains the local reason when known.
 

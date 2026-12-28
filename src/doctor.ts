@@ -1,3 +1,4 @@
+import { botProfile, checkWebhook, parseBot, type BotIdentity } from './bot-settings.js';
 import { CodexClient } from './codex.js';
 import { connectCodex } from './codex-connection.js';
 import { latestCodexVersion } from './codex-release.js';
@@ -5,7 +6,6 @@ import { configExists, dataDirectory, readBotToken, readConfig, sessionDirectory
 import { readDoctorState, type DoctorState } from './doctor-state.js';
 import { relayVersion } from './runtime-info.js';
 import { TelegramClient, TelegramError } from './telegram.js';
-import { object, string } from './types.js';
 
 function failure(error: unknown): string {
   if (!(error instanceof TelegramError) || !error.status) return 'connection or response unavailable';
@@ -14,7 +14,47 @@ function failure(error: unknown): string {
   return `Telegram returned ${error.status}`;
 }
 
-async function checkTelegram(home: string, redact: boolean): Promise<boolean> {
+function reportBot(value: unknown, config: Config, redact: boolean): boolean {
+  let bot: BotIdentity;
+  try { bot = parseBot(value); }
+  catch { console.error('Bot API: FAILED — unexpected getMe response.'); return false; }
+  console.log(`Bot API: OK${!redact && bot.username ? ' @' + bot.username : ''}`);
+  if (config.botId !== undefined && config.botId !== bot.id) {
+    console.error('Bot identity: FAILED — the local token belongs to a different bot. Restore the original bot token.');
+    return false;
+  }
+  if (config.botId === undefined) console.warn('Bot identity: WARNING — legacy configuration has no saved bot ID.');
+  else console.log('Bot identity: OK (matches the saved bot)');
+
+  const checks = [
+    ['Private topics', 'has_topics_enabled', true],
+    ['User topic creation and deletion', 'allows_users_to_create_topics', config.botSetup !== undefined],
+    ['Joining groups', 'can_join_groups', false],
+    ['Topic sidebar', 'has_topic_sidebar', false],
+  ] as const;
+  let ok = true;
+  let differs = false;
+  for (const [label, field, required] of checks) {
+    const actual = bot[field], expected = botProfile[field];
+    const value = actual === undefined ? 'unverified' : actual ? 'enabled' : 'disabled';
+    if (actual === expected) console.log(`${label}: OK (${value})`);
+    else {
+      differs = true;
+      const detail = `${value}. The relay profile expects ${expected ? 'enabled' : 'disabled'}.`;
+      if (required) { console.error(`${label}: FAILED — ${detail}`); ok = false; }
+      else console.warn(`${label}: WARNING — ${detail}`);
+    }
+  }
+  if (!config.botSetup?.pending && (differs || config.botId === undefined)) {
+    console.log('To apply the relay profile to this dedicated bot, run npm start -- bot configure.');
+  }
+  return ok;
+}
+
+async function checkTelegram(home: string, config: Config, redact: boolean): Promise<boolean> {
+  const pending = config.botSetup?.pending === true;
+  if (pending) console.error('Bot setup: FAILED — configuration pending. Run npm start -- bot configure.');
+  console.log('Bot access: not verifiable with this bot token. Check Restrict Bot Usage and the exceptions list in @BotFather.');
   let token: string;
   try { token = readBotToken(home); }
   catch {
@@ -27,21 +67,13 @@ async function checkTelegram(home: string, redact: boolean): Promise<boolean> {
   if (identity.status === 'rejected') {
     console.error(`Bot API: FAILED — ${failure(identity.reason)}.\nPrivate topics: not verified.`);
     ok = false;
-  } else {
-    const me = object(identity.value);
-    if (me.is_bot !== true) { console.error('Bot API: FAILED — unexpected getMe response.'); ok = false; }
-    else {
-      console.log(`Bot API: OK${!redact && me.username ? ' @' + string(me.username) : ''}`);
-      if (me.has_topics_enabled === true) console.log('Private topics: OK');
-      else { console.error('Private topics: FAILED — enable private-chat topics in @BotFather.'); ok = false; }
-    }
-  }
+  } else ok = reportBot(identity.value, config, redact);
   if (webhook.status === 'rejected') { console.error(`Webhook: FAILED — ${failure(webhook.reason)}.`); return false; }
-  const url = object(webhook.value).url;
-  if (typeof url !== 'string') { console.error('Webhook: FAILED — unexpected getWebhookInfo response.'); return false; }
-  if (url) { console.error('Webhook: FAILED — already configured. Use a dedicated bot for polling.'); return false; }
+  const status = checkWebhook(webhook.value);
+  if (status === 'invalid') { console.error('Webhook: FAILED — unexpected getWebhookInfo response.'); return false; }
+  if (status === 'configured') { console.error('Webhook: FAILED — already configured. Use a dedicated bot for polling.'); return false; }
   console.log('Webhook: OK (none configured)');
-  return ok;
+  return ok && !pending;
 }
 
 function pendingAge(at: number | null): string {
@@ -145,7 +177,7 @@ export async function doctor(args: string[]): Promise<void> {
       console.error('Codex: FAILED — check the native executable and start a Codex session with a shared daemon.');
       return false;
     }),
-    configured ? checkTelegram(home, args.includes('--redact')) : true,
+    configured ? checkTelegram(home, configured, args.includes('--redact')) : true,
   ]);
   if (args.includes('--check-codex-update')) {
     const latest = await latestCodexVersion();

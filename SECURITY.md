@@ -17,6 +17,16 @@ See Telegram's [two-step verification guidance](https://telegram.org/faq#q-how-d
 
 Setup displays this trust model without adding an acknowledgement gate. This guidance does not weaken existing owner checks or native approvals, and the relay does not change Telegram account security settings on your behalf.
 
+## Protect the bot and pairing
+
+Use one dedicated bot. Open its settings in [@BotFather](https://t.me/BotFather). If **Restrict Bot Usage** is available, enable it and remove any exceptions to limit access to the bot owner. Pair from that account. The bot's own token cannot read or change this restriction. Group restrictions and topic settings do not restrict who can open a private chat. The relay checks the paired sender and private chat independently.
+
+Enter the bot token only at the hidden local prompt. Keep pairing codes and links out of screenshots, logs and support requests. Anyone who obtains an unexpired code could attempt to pair their own account. A successful private `/start` identifies the sender who supplied the code. It does not establish that the sender created the bot.
+
+Starting with v0.1.27, confirming the displayed setup also authorizes [four bot-wide settings](README.md#automatic-bot-setup). Use a bot with no other polling client or webhook. The relay never removes a webhook for you.
+
+For an older pairing without a recorded bot ID, stop the relay and check the bot shown by `npm start -- bot configure`. Enter its numeric **bot ID** locally only if it is the original bot. If a saved ID and the token's bot disagree, keep the relay stopped. Restore credentials for the original bot. Never remove the saved identity to route existing messages or files through a replacement.
+
 ## Relay safeguards
 
 - Only one numeric owner ID in its matching private chat is accepted. Groups and other senders are rejected before journaling or creating per-sender work.

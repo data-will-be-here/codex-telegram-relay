@@ -1,8 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
-import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { privateDirectory, type DirectoryAccess } from './config.js';
+import type { DirectoryAccess } from './config.js';
+import { acquireRelayLock } from './relay-lock.js';
 import { displayName, object, string, type Binding, type Json, type MessageMode, type SessionDefaults } from './types.js';
 import { type ViewMode, type WidgetCard, type WidgetDelivery } from './widget-types.js';
 import { type FormattedText } from './format.js';
@@ -101,25 +102,9 @@ export class State {
   private deliveryAccess?: (context: DeliveryContext) => DirectoryAccess;
   readonly deliveryLimit: DeliveryLimit;
   private databaseClosed = false;
-  private lock: string;
-  private lockValue: string;
+  private readonly releaseLock: () => void;
   constructor(readonly home: string) {
-    privateDirectory(home);
-    this.lock = join(home, 'relay.lock');
-    this.lockValue = `${process.pid}:${randomUUID()}`;
-    if (existsSync(this.lock)) {
-      if (!lstatSync(this.lock).isFile() || lstatSync(this.lock).isSymbolicLink()) throw new Error('Invalid relay lock.');
-      const old = readFileSync(this.lock, 'utf8');
-      const pid = Number(old.split(':')[0]);
-      let alive = true;
-      try { if (Number.isSafeInteger(pid) && pid > 0) process.kill(pid, 0); else throw new Error('Invalid lock PID.'); }
-      catch (error) { if (object(error).code === 'ESRCH') alive = false; }
-      if (alive) throw new Error('Another relay may already be running. Stop it before starting a second consumer.');
-      if (readFileSync(this.lock, 'utf8') !== old) throw new Error('Relay lock changed; try again.');
-      unlinkSync(this.lock);
-    }
-    const fd = openSync(this.lock, 'wx', 0o600);
-    writeFileSync(fd, this.lockValue); closeSync(fd);
+    this.releaseLock = acquireRelayLock(home);
     try {
       const path = join(home, 'state.sqlite');
       const existingState = existsSync(path);
@@ -238,11 +223,11 @@ export class State {
         else this.fallbackWidgetAnswer(Number(row.id));
       }
       this.prune();
-    } catch (error) { unlinkSync(this.lock); throw error; }
+    } catch (error) { this.releaseLock(); throw error; }
   }
   close(options: { retainLock?: boolean } = {}): void {
     if (!this.databaseClosed) { this.db.close(); this.databaseClosed = true; }
-    if (!options.retainLock && existsSync(this.lock) && readFileSync(this.lock, 'utf8') === this.lockValue) unlinkSync(this.lock);
+    if (!options.retainLock) this.releaseLock();
   }
   sessionDefaults(owner: number): SessionDefaults {
     const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get('sessionDefaults/' + owner);

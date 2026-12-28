@@ -478,6 +478,26 @@ Local Windows validation: 302 tests, 298 passed, four platform/opt-in skips, zer
 
 Run `CODEX_RELAY_NATIVE_PERMISSIONS=1 node --test dist/test/native-permissions.test.js` after building (PowerShell: `$env:CODEX_RELAY_NATIVE_PERMISSIONS='1'`). This opt-in test starts its own native App Server with a temporary `CODEX_HOME`; it never changes the user's daemon or sessions. With Codex CLI 0.166.0, the real native test passed: Full Access needed its separate Telegram-adapter confirmation, profile/reviewer settings survived an App Server restart, no model turn was created and the temporary global config remained byte-for-byte unchanged. Telegram delivery/appearance uses an adapter in this test; a real-client check remains separate.
 
+## Bot setup acceptance (v0.1.27)
+
+The automated suite simulates the Telegram API. Check the actual client and bot separately before claiming live acceptance.
+
+### With a simulated Telegram API
+
+- Start with private topics off. Check the pairing link and manual `/start CODE` path separately. Reject expired codes, non-private replies and conflicting senders. Verify that settings stay unchanged until the pairing has been saved locally. Keep a later update from the same batch for normal polling.
+- Compare the outgoing [setMySettings](https://core.telegram.org/bots/api#setmysettings) payload with the [four targets](../README.md#automatic-bot-setup). Preserve explicit `false` values. Leave missing optional fields alone. With all values matching, expect no settings write. Confirm the result with a fresh `getMe`, including after a lost response. Verify that mismatched required settings block a new installation while group and sidebar differences only warn.
+- Interrupt setup after saving the pairing. With the relay stopped, run `npm start -- bot configure` and verify recovery without pairing again. Exercise a legacy profile with correct and incorrect numeric bot ID confirmation. Check that a different saved bot ID blocks startup before any queue sends. Reject a configured webhook without deleting it.
+- Verify that `doctor` makes no Telegram changes, `start` never calls `setMySettings`, and command synchronization stays scoped to the paired owner's private chat. Check separate outcomes for the menu and welcome message. Preserve user choices and queued work.
+
+### In a Telegram client, with a dedicated test bot
+
+Use an authorized test installation. Keep credentials, pairing links and codes private. These checks require a real client and are outside the synthetic suite.
+
+1. If **Restrict Bot Usage** is available in @BotFather, verify the restriction and the exceptions list manually. The bot's own token cannot confirm either.
+2. Pair with topics initially off, then start the relay. Verify that it creates a topic for an eligible Codex session and that users cannot create or delete private topics. Check the owner command menu and its result separately from the welcome message.
+3. Open `/permissions` in the connected topic and tap **Close** without selecting a mode. Confirm the menu closes. A passing `doctor` cannot establish button delivery. The relay leaves `callback_query_mode` unchanged.
+4. If topic creation has an unknown outcome, check Telegram first. Use `/bind SESSION_ID` inside the existing topic if it appeared. Use `/repair SESSION_ID` only if no topic appeared, respecting any Telegram retry delay.
+
 ## Installation acceptance checklist
 
 - Configure a dedicated BotFather bot with private topics and complete owner pairing (performed for one local installation; repeat for each installation).

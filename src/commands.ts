@@ -1,4 +1,5 @@
 import { array, object, string, type Telegram } from './types.js';
+import { TelegramError } from './telegram.js';
 
 const commands = [
   { command: 'help', args: '', en: 'Show available relay commands' },
@@ -27,7 +28,7 @@ export function commandHelp(): string {
 }
 
 /** Sync only the owner's chat. Menu registration is optional and never changes authorization. */
-export async function syncCommandMenu(telegram: Telegram, ownerId: number): Promise<boolean> {
+export async function syncCommandMenu(telegram: Telegram, ownerId: number, options: { setup?: boolean } = {}): Promise<boolean> {
   if (!Number.isSafeInteger(ownerId) || ownerId <= 0) return false;
   let synced = true;
   // Overwrite the legacy Russian scope too, so existing installations use English consistently.
@@ -39,7 +40,11 @@ export async function syncCommandMenu(telegram: Telegram, ownerId: number): Prom
       if (current.length === desired.length && current.every((c, i) => c.command === desired[i]!.command &&
           string(c.description) === desired[i]!.description && c.is_ephemeral !== true)) continue;
       if (await telegram.call('setMyCommands', { scope, language_code: language, commands: desired }) !== true) synced = false;
-    } catch {
+    } catch (error) {
+      if (error instanceof TelegramError && (error.status === 429 || error.status === 401)) {
+        if (options.setup) throw error;
+        return false;
+      }
       // Continue with the other language; failed or uncertain idempotent settings can be retried next start.
       synced = false;
     }

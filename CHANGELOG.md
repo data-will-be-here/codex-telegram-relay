@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.27 — 2026-12-28
+
+- Pair one dedicated bot through a five-minute Telegram link or the displayed `/start CODE`. Review the bot identity and proposed changes in the terminal before polling begins.
+- Configure private topics after saving the pairing. Reserve topic creation and deletion for the bot, disable new group invitations and turn off the topic sidebar. Verify the result and sync commands for the paired owner.
+- Resume interrupted setup with `npm start -- bot configure` while the relay is stopped. Keep existing installations paired and leave their bot settings unchanged on upgrade.
+- Check the saved bot ID and topic settings in `doctor`. To restrict who can contact the bot, enable **Restrict Bot Usage** in @BotFather and check the exceptions list manually.
+
 ## 0.1.26 — 2026-12-26
 
 - Explain interrupted Codex response streams and preserve partial replies. **Continue** asks Codex to check completed steps and finish the remaining work once. Only the latest failed turn in an available session is eligible.

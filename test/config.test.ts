@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, closeSync, copyFileSync, linkSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
-import { codexCandidates, loadConfig, readConfig, saveConfig, updateConfig, validateBinary, findCodex, type Config } from '../src/config.js';
+import { assertFreshSetup, codexCandidates, loadConfig, readConfig, saveConfig, updateConfig, validateBinary, findCodex, type Config } from '../src/config.js';
 import { temporary } from './helpers.js';
 import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -51,6 +51,85 @@ test('repeated setup, invalid preferences and linked configuration files preserv
     assert.throws(() => updateConfig(f.dir, current => { current.sessionScope = 'all'; }), /link/u);
     assert.equal(readFileSync(path, 'utf8'), before);
     assert.equal(readFileSync(join(f.dir, 'bot.token'), 'utf8').trim(), token);
+  } finally { f.close(); }
+});
+
+test('a fresh pairing cannot adopt an orphaned token, database or SQLite sidecar', () => {
+  const f = temporary();
+  try {
+    const config: Config = { version: 1, ownerId: 42, roots: [f.dir], codexBinary: process.execPath };
+    for (const name of ['bot.token', 'state.sqlite', 'state.sqlite-wal', 'state.sqlite-shm', 'state.sqlite-journal']) {
+      const home = join(f.dir, 'profile-' + name);
+      assertFreshSetup(home);
+      assert.equal(existsSync(home), false);
+      mkdirSync(home);
+      writeFileSync(join(home, name), 'original', { mode: 0o600 });
+      assert.throws(() => assertFreshSetup(home), /existing|already|restore/iu);
+      assert.equal(existsSync(join(home, 'config.lock')), false);
+      assert.throws(() => saveConfig(home, config, 'replacement'), /existing|already|restore/iu);
+      assert.equal(readFileSync(join(home, name), 'utf8'), 'original');
+      if (name !== 'bot.token') assert.equal(existsSync(join(home, 'bot.token')), false);
+      assert.throws(() => readConfig(home), { code: 'ENOENT' });
+    }
+  } finally { f.close(); }
+});
+
+test('a pinned bot and its unfinished setup survive preference changes and cannot be reassigned', () => {
+  const f = temporary();
+  try {
+    const botSetup = { version: 1 as const, pending: true, pairingUpdateId: 0, retryAt: Date.now() + 30_000 };
+    const config: Config = { version: 1, ownerId: 42, botId: 12345, botSetup, roots: [f.dir], codexBinary: process.execPath };
+    saveConfig(f.dir, config, '12345:' + 'synthetic'.repeat(4));
+    const saved = loadConfig(f.dir);
+    assert.equal(saved.config.botId, config.botId);
+    assert.deepEqual(saved.config.botSetup, botSetup);
+    updateConfig(f.dir, current => { current.sessionScope = 'all'; });
+    assert.deepEqual(readConfig(f.dir).botSetup, botSetup);
+    const before = readFileSync(join(f.dir, 'config.json'), 'utf8');
+    assert.throws(() => updateConfig(f.dir, current => { current.botId = 98765; }), /paired bot/u);
+    assert.throws(() => updateConfig(f.dir, current => { delete current.botId; }), /paired bot/u);
+    assert.equal(readFileSync(join(f.dir, 'config.json'), 'utf8'), before);
+    updateConfig(f.dir, current => { current.botSetup = { version: 1, pending: false }; });
+    const completed = loadConfig(f.dir);
+    assert.deepEqual(completed.config.botSetup, { version: 1, pending: false });
+    assert.equal(completed.config.botId, config.botId);
+    assert.equal(completed.token, saved.token);
+  } finally { f.close(); }
+});
+
+test('a legacy profile accepts an explicit bot identity without changing its owner', () => {
+  const f = temporary();
+  try {
+    const legacy = { version: 1, ownerId: 42, roots: [f.dir], codexBinary: process.execPath };
+    writeFileSync(join(f.dir, 'config.json'), JSON.stringify(legacy), { mode: 0o600 });
+    const before = readConfig(f.dir);
+    assert.equal(before.botId, undefined);
+    assert.equal(before.botSetup, undefined);
+    const botSetup = { version: 1 as const, pending: true, pairingUpdateId: Number.MAX_SAFE_INTEGER - 1, retryAt: 0 };
+    updateConfig(f.dir, current => { current.botId = 12345; current.botSetup = botSetup; });
+    assert.deepEqual(readConfig(f.dir), { ...before, botId: 12345, botSetup });
+  } finally { f.close(); }
+});
+
+test('an invalid bot identity or setup cannot silently become an unpaired profile', () => {
+  const f = temporary();
+  try {
+    const config: Config = { version: 1, ownerId: 42, roots: [f.dir], codexBinary: process.execPath };
+    const setup = { version: 1 as const, pending: true };
+    assert.throws(() => saveConfig(f.dir, { ...config, botSetup: setup }, 'synthetic'), /Invalid bot/u);
+    assert.equal(existsSync(join(f.dir, 'bot.token')), false);
+    const invalid = [
+      ...[null, '12345', 0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1].map(botId => ({ botId })),
+      { botSetup: setup },
+      ...[null, {}, { version: 2, pending: true }, { version: 1, pending: 'true' },
+        { ...setup, pairingUpdateId: -1 }, { ...setup, pairingUpdateId: '9' }, { ...setup, pairingUpdateId: Number.MAX_SAFE_INTEGER },
+        { ...setup, retryAt: -1 }, { ...setup, retryAt: 1.5 }, { ...setup, retryAt: Number.MAX_SAFE_INTEGER + 1 },
+      ].map(botSetup => ({ botId: 12345, botSetup })),
+    ];
+    for (const fields of invalid) {
+      writeFileSync(join(f.dir, 'config.json'), JSON.stringify({ ...config, ...fields }), { mode: 0o600 });
+      assert.throws(() => readConfig(f.dir), /Invalid bot/u, JSON.stringify(fields));
+    }
   } finally { f.close(); }
 });
 
@@ -143,14 +222,15 @@ test('saving configuration removes pre-existing broad Windows grants from both t
   const temp = temporary();
   try {
     const home = join(temp.dir, 'relay'); mkdirSync(home);
-    const token = join(home, 'bot.token'); writeFileSync(token, 'old synthetic value');
-    for (const [path, rule] of [[home, '*S-1-1-0:(OI)(CI)R'], [token, '*S-1-5-11:R']]) {
-      assert.equal(spawnSync('icacls.exe', [path!, '/grant', rule!], { windowsHide: true }).status, 0);
-    }
+    const token = join(home, 'bot.token');
+    assert.equal(spawnSync('icacls.exe', [home, '/grant', '*S-1-1-0:(OI)(CI)R'], { windowsHide: true }).status, 0);
     saveConfig(home, { version: 1, ownerId: 42, roots: [temp.dir], codexBinary: process.execPath }, String(12345) + ':' + 'synthetic'.repeat(4));
     const command = '$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $paths = @($env:RELAY_ACL_TEST_PATH, (Join-Path $env:RELAY_ACL_TEST_PATH "bot.token"), (Join-Path $env:RELAY_ACL_TEST_PATH "config.json")); $bad = @($paths | ForEach-Object { (Get-Acl -LiteralPath $_).Access | Where-Object { $_.AccessControlType -eq "Allow" -and $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -ne $sid } }); if ($bad.Count) { exit 1 }';
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { windowsHide: true, env: { ...process.env, RELAY_ACL_TEST_PATH: home } });
-    assert.equal(result.status, 0, 'Private relay files must not retain broad explicit grants.');
+    const check = () => spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { windowsHide: true, env: { ...process.env, RELAY_ACL_TEST_PATH: home } });
+    assert.equal(check().status, 0, 'Initial pairing must protect the directory and all new files.');
+    assert.equal(spawnSync('icacls.exe', [token, '/grant', '*S-1-5-11:R'], { windowsHide: true }).status, 0);
+    updateConfig(home, current => { current.sessionScope = 'selected'; });
+    assert.equal(check().status, 0, 'Private relay files must not retain broad explicit grants.');
     assert.equal(loadConfig(home).config.ownerId, 42);
   } finally { temp.close(); }
 });
