@@ -23,9 +23,9 @@ Use one dedicated bot. Open its settings in [@BotFather](https://t.me/BotFather)
 
 Enter the bot token only at the hidden local prompt. Keep pairing codes and links out of screenshots, logs and support requests. Anyone who obtains an unexpired code could attempt to pair their own account. A successful private `/start` identifies the sender who supplied the code. It does not establish that the sender created the bot.
 
-**On `dev` only**, confirming the displayed setup also authorizes [four bot-wide settings](README.md#automatic-bot-setup-on-dev). Use a bot with no other polling client or webhook. The relay never removes a webhook for you. The released `v0.1.26` requires manual topic setup.
+Starting with v0.1.27, confirming the displayed setup also authorizes [four bot-wide settings](README.md#automatic-bot-setup). Use a bot with no other polling client or webhook. The relay never removes a webhook for you.
 
-For an older pairing without a recorded bot ID, stop the relay and check the bot shown by `npm start -- bot configure` on `dev`. Enter its numeric **bot ID** locally only if it is the original bot. If a saved ID and the token's bot disagree, keep the relay stopped. Restore credentials for the original bot. Never remove the saved identity to route existing messages or files through a replacement.
+For an older pairing without a recorded bot ID, stop the relay and check the bot shown by `npm start -- bot configure`. Enter its numeric **bot ID** locally only if it is the original bot. If a saved ID and the token's bot disagree, keep the relay stopped. Restore credentials for the original bot. Never remove the saved identity to route existing messages or files through a replacement.
 
 ## Relay safeguards
 

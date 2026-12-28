@@ -478,14 +478,14 @@ Local Windows validation: 302 tests, 298 passed, four platform/opt-in skips, zer
 
 Run `CODEX_RELAY_NATIVE_PERMISSIONS=1 node --test dist/test/native-permissions.test.js` after building (PowerShell: `$env:CODEX_RELAY_NATIVE_PERMISSIONS='1'`). This opt-in test starts its own native App Server with a temporary `CODEX_HOME`; it never changes the user's daemon or sessions. With Codex CLI 0.166.0, the real native test passed: Full Access needed its separate Telegram-adapter confirmation, profile/reviewer settings survived an App Server restart, no model turn was created and the temporary global config remained byte-for-byte unchanged. Telegram delivery/appearance uses an adapter in this test; a real-client check remains separate.
 
-## Bot setup acceptance on dev
+## Bot setup acceptance (v0.1.27)
 
-These are checks to perform. The `v0.1.26` tag still requires private topics to be enabled manually and does not include `bot configure`.
+The automated suite simulates the Telegram API. Check the actual client and bot separately before claiming live acceptance.
 
 ### With a simulated Telegram API
 
 - Start with private topics off. Check the pairing link and manual `/start CODE` path separately. Reject expired codes, non-private replies and conflicting senders. Verify that settings stay unchanged until the pairing has been saved locally. Keep a later update from the same batch for normal polling.
-- Compare the outgoing [setMySettings](https://core.telegram.org/bots/api#setmysettings) payload with the [four targets](../README.md#automatic-bot-setup-on-dev). Preserve explicit `false` values. Leave missing optional fields alone. With all values matching, expect no settings write. Confirm the result with a fresh `getMe`, including after a lost response. Verify that mismatched required settings block a new installation while group and sidebar differences only warn.
+- Compare the outgoing [setMySettings](https://core.telegram.org/bots/api#setmysettings) payload with the [four targets](../README.md#automatic-bot-setup). Preserve explicit `false` values. Leave missing optional fields alone. With all values matching, expect no settings write. Confirm the result with a fresh `getMe`, including after a lost response. Verify that mismatched required settings block a new installation while group and sidebar differences only warn.
 - Interrupt setup after saving the pairing. With the relay stopped, run `npm start -- bot configure` and verify recovery without pairing again. Exercise a legacy profile with correct and incorrect numeric bot ID confirmation. Check that a different saved bot ID blocks startup before any queue sends. Reject a configured webhook without deleting it.
 - Verify that `doctor` makes no Telegram changes, `start` never calls `setMySettings`, and command synchronization stays scoped to the paired owner's private chat. Check separate outcomes for the menu and welcome message. Preserve user choices and queued work.
 
